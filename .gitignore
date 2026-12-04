@@ -1,0 +1,19 @@
+# Python / Packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# tokeneff runtime state
+.tokeneff/coordination.db*
+.tokeneff/agent_log.jsonl
+
+# OS / Editors
+.DS_Store
+.vscode/
+.idea/

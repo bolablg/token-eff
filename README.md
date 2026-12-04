@@ -1,0 +1,442 @@
+# tokeneff
+
+**Provider-keyed, Markdown-configured (`tokeneff.md`), CLI-first token efficiency and cross-conversation agent coordination for AI coding workflows.**
+
+`tokeneff` solves two everyday problems when coding with LLMs across **Antigravity, Claude Code, Codex CLI, Gemini CLI, and Cursor**:
+
+1. **Stop burning expensive reasoning tokens on basic work**: Route raw log reading, test output triage, and file summaries through your configured `small` model tier (via local CLI subscriptions first, or API keys if configured) so your high-tier reasoning model only receives concise, high-signal facts.
+2. **Coordinate multiple separate conversations on the same project**: When two or more independent chats edit the same repository simultaneously, `tokeneff` maintains an automatic project-level agent log and intent-aware file locks so non-conflicting work can proceed while conflicting edits wait.
+
+---
+
+## Table of Contents
+
+1. [How It Works (Two Modes)](#how-it-works-two-modes)
+2. [Installation](#installation)
+3. [Computer-Level vs. Project-Level Configuration](#computer-level-vs-project-level-configuration)
+4. [Default Configuration (`tokeneff.md`)](#default-configuration-tokeneffmd)
+5. [How to Customize Your Configuration](#how-to-customize-your-configuration)
+6. [Everyday Usage & CLI Reference](#everyday-usage--cli-reference)
+7. [Cross-Conversation Coordination Guide](#cross-conversation-coordination-guide)
+8. [Monitoring Efficiency & ROI (`tokeneff stats`)](#monitoring-efficiency--roi-tokeneff-stats)
+9. [Per-Tool Integration Details](#per-tool-integration-details)
+10. [MCP Tools Reference](#mcp-tools-reference)
+11. [Troubleshooting](#troubleshooting)
+
+---
+
+## How It Works (Two Modes)
+
+`tokeneff` uses a single human-readable `tokeneff.md` file to drive two progressive layers:
+
+| Layer | Setup Required | How It Works |
+| :--- | :--- | :--- |
+| **Lite Mode** *(Zero-Install)* | Drop `AGENTS.md` + `tokeneff.md` into your repo (or `~/tokeneff.md`). | Agents read `tokeneff.md` directly and follow your provider's `small` / `coding` / `reasoning` model rules using native subagents. |
+| **Enforced Mode** *(Recommended)* | Install `tokeneff` (`pip install -e .`) and run `tokeneff init` (or `tokeneff setup-global`). | Adds `tokeneff run` / `tokeneff summarize`, lifecycle hooks (Antigravity, Claude Code, Gemini CLI), an MCP server (Antigravity, Claude Code, Codex, Gemini CLI, Cursor), **automatic zero-setup SQLite file locking** (`.tokeneff/coordination.db`), and **efficiency metrics** (`tokeneff stats`). |
+
+---
+
+## Installation
+
+Requires **Python 3.9+** (zero third-party Python dependencies).
+
+### 1. Install the `tokeneff` CLI locally (editable install)
+
+```bash
+cd "/Volumes/Bolaji_SSD/LLM - Learning/tokeneff"
+pip install -e .
+```
+
+Verify installation:
+
+```bash
+tokeneff --version
+tokeneff doctor
+```
+
+> If you don't want to install globally into system Python, you can use `pipx install -e .` or run directly via `PYTHONPATH=src python3 -m tokeneff`.
+
+### 2. Optional: Set up computer-level defaults & global tool integrations
+
+Create `~/.tokeneff/tokeneff.md` and install global rules, MCP entries, and hooks across **all supported tools** (`antigravity`, `claude`, `codex`, `gemini`, `cursor`):
+
+```bash
+# Install ~/.tokeneff/tokeneff.md + global integrations for all tools:
+tokeneff setup-global
+
+# Or pick specific providers / tools:
+tokeneff setup-global --providers gemini,codex,claude
+tokeneff setup-global --clients antigravity,claude,codex
+tokeneff setup-global --no-plugins   # only create ~/.tokeneff/tokeneff.md
+```
+
+This safely prepends `<!-- tokeneff:start --> ... <!-- tokeneff:end -->` into existing global `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, and `~/.gemini/GEMINI.md` without overwriting your existing rules.
+
+---
+
+## Computer-Level vs. Project-Level Configuration
+
+`tokeneff` resolves configuration in strict precedence order:
+
+1. **Project level** *(highest priority — checked in order)*:
+   - `<project_root>/tokeneff.md` *(recommended)*
+   - `<project_root>/.tokeneff/tokeneff.md`
+   - `<project_root>/.tokeneff/config.json` *(legacy JSON support)*
+2. **Computer / Desktop level**:
+   - `~/.tokeneff/tokeneff.md` *(or `$TOKENEFF_HOME/tokeneff.md`)*
+   - `~/tokeneff.md`
+   - `~/.tokeneff/config.json`
+3. **Built-in defaults** *(used if neither exists)*
+
+### Bypass vs. Merge Behavior
+
+- **`override_mode: bypass`** *(default)*: If a project has `tokeneff.md`, it **completely bypasses** your computer-level `~/.tokeneff/tokeneff.md`. Any omitted setting falls back only to built-in defaults.
+- **`override_mode: merge`**: Set `- override_mode: merge` in a project's `tokeneff.md` if you want to inherit your computer-level config and only change specific fields (such as adding one custom model or toggling `semantic_conflict_check`).
+
+---
+
+## Default Configuration (`tokeneff.md`)
+
+Even before you create a `tokeneff.md` file, `tokeneff` ships with built-in defaults covering **`gemini`**, **`codex`** (OpenAI), and **`claude`** (Anthropic) simultaneously, preferring local CLI subscriptions first (`cli`) with optional HTTP API fallback (`api`):
+
+| Provider Key | Protocol (`kind`) | Default Clients | `small` (logs, tests, summaries) | `coding` (implementation) | `reasoning` (architecture, debug) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`gemini`** | `gemini` | `antigravity`, `gemini`, `gemini-cli` | `gemini-3.5-flash-lite` → `gemini-3.8-flash` → `flash-lite` | `gemini-4-hydrogen` → `gemini-3.8-flash` → `flash` | `gemini-4-carbon` → `gemini-4-neon` → `gemini-4-argon` → `pro` |
+| **`codex`** | `openai` | `codex`, `codex-cli`, `openai`, `cursor` | `gpt-6-luna` → `gpt-6.1-terra` → `gpt-5.4-mini` → `gpt-5.4-nano` | `gpt-6.2-sol` → `gpt-6.1-sol` → `gpt-6-sol` → `gpt-5.5` → `gpt-5.3-codex` | `gpt-6-astra` → `gpt-6-pro` → `gpt-5.5-pro` → `gpt-5.4-pro` |
+| **`claude`** | `anthropic` | `claude`, `claude-code`, `anthropic` | `claude-haiku-5-5` → `haiku` | `claude-sonnet-5-5` → `sonnet` | `claude-opus-5-5` → `claude-fable-5-2` → `opus` |
+
+*(Optional built-in preset: `ollama` is also available when requested via `--providers ...,ollama`.)*
+
+When you run `tokeneff setup-global` or `tokeneff init`, `tokeneff` writes this complete default configuration to `tokeneff.md` in plain Markdown so you can inspect and customize every value without JSON syntax:
+
+```markdown
+# tokeneff Configuration
+
+## Settings
+- override_mode: bypass
+- default_provider: gemini
+- cross_provider_fallback: false
+- coordination_enabled: true
+- lock_ttl_seconds: 1800
+- release_on_stop: true
+- semantic_conflict_check: false
+- default_lock_mode: shared_intent
+- prefer_rtk: true
+- min_chars_for_llm: 800
+- max_input_chars_to_small_model: 32000
+- timeout_seconds: 45
+
+## Task Routing
+- read_logs: small
+- read_tests: small
+- summarize_files: small
+- search_codebase: small
+- conflict_check: small
+- implement_feature: coding
+- refactor: coding
+- write_tests: coding
+- architecture_plan: reasoning
+- complex_debug: reasoning
+- code_review: reasoning
+
+## Providers
+
+### gemini
+- enabled: true
+- kind: gemini
+- clients: antigravity, gemini, gemini-cli
+- backend_priority: cli, api
+- cli_command: gemini --model {model} -p {prompt}
+- cli_input: arg
+- api_base: https://generativelanguage.googleapis.com/v1beta
+- api_key_env: GEMINI_API_KEY
+- small: gemini-3.5-flash-lite, gemini-3.8-flash, flash-lite
+- coding: gemini-4-hydrogen, gemini-3.8-flash, flash
+- reasoning: gemini-4-carbon, gemini-4-neon, gemini-4-argon, pro
+- small_hint: Delegate log/test reading and file scans to flash_lite (gemini-3.5-flash-lite) or tokeneff_summarize.
+
+### codex
+- enabled: true
+- kind: openai
+- clients: codex, codex-cli, openai, cursor
+- backend_priority: cli, api
+- cli_command: codex exec -m {model} -
+- cli_input: stdin
+- api_base: https://api.openai.com/v1
+- api_key_env: OPENAI_API_KEY
+- small: gpt-6-luna, gpt-6.1-terra, gpt-5.4-mini, gpt-5.4-nano
+- coding: gpt-6.2-sol, gpt-6.1-sol, gpt-6-sol, gpt-5.5, gpt-5.3-codex
+- reasoning: gpt-6-astra, gpt-6-pro, gpt-5.5-pro, gpt-5.4-pro
+- small_hint: Use fast mini/efficient models (gpt-6-luna / gpt-5.4-mini) or tokeneff_summarize for log/test triage.
+
+### claude
+- enabled: true
+- kind: anthropic
+- clients: claude, claude-code, anthropic
+- backend_priority: cli, api
+- cli_command: claude -p --model {model} --no-session-persistence
+- cli_input: stdin
+- api_base: https://api.anthropic.com/v1
+- api_key_env: ANTHROPIC_API_KEY
+- small: claude-haiku-5-5, haiku
+- coding: claude-sonnet-5-5, sonnet
+- reasoning: claude-opus-5-5, claude-fable-5-2, opus
+- small_hint: Delegate log/test reading and exploration to a subagent with model='haiku' or tokeneff_summarize.
+```
+
+### Key Concepts
+
+- **Providers as the Entry Point**: Every provider listed under `## Providers` (`### gemini`, `### codex`, `### claude`, optional `### ollama`, or custom providers like `### deepseek`) is active simultaneously.
+  - A request from Antigravity or Gemini CLI uses `### gemini`.
+  - A request from Codex CLI uses `### codex`.
+  - A request from Claude Code uses `### claude`.
+  - Because `cross_provider_fallback` is `false` by default, fallback stays inside the provider you are currently using.
+- **Ordered Model Fallback Lists**: In `- small: model_1, model_2, model_3`, `tokeneff` tries `model_1` first and automatically falls back to `model_2`, `model_3`, etc. if unavailable or rate-limited.
+- **CLI Subscription First (`backend_priority: cli, api`)**: `tokeneff` exhausts your `small` models on the local CLI (`gemini`, `codex`, `claude`, `ollama`) using your existing subscription before trying API keys. Spawned child CLIs automatically receive `TOKENEFF_CHILD=1` so they never re-trigger coordination locks recursively.
+- **Zero-LLM Threshold (`min_chars_for_llm: 800`)**: Outputs smaller than 800 compressed chars are returned immediately with zero LLM calls.
+
+---
+
+## How to Customize Your Configuration
+
+Start by generating a `tokeneff.md` file either at your computer level (`tokeneff setup-global`) or project level (`tokeneff init`), then edit it in any text editor.
+
+### 1. Reorder, add, or remove models in a tier
+Change the comma-separated list under `small:`, `coding:`, or `reasoning:` inside any `### <provider>` section. The first item is always tried first:
+```markdown
+### codex
+- small: gpt-5.4-mini, gpt-6-luna
+- coding: gpt-5.5, gpt-5.3-codex
+```
+
+### 2. Switch between CLI subscriptions and API keys
+- **Prefer local CLI subscription** *(default)*: `- backend_priority: cli, api`
+- **Prefer HTTP API keys**: `- backend_priority: api, cli` (and export `GEMINI_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY`)
+- **CLI-only (never fall back to API)** or **API-only**: `- backend_priority: cli` or `- backend_priority: api`
+- **Custom CLI binary path or flags**: edit `cli_command` and `cli_input` (`stdin` pipes the prompt over stdin; `arg` substitutes `{prompt}` into CLI args):
+```markdown
+- cli_command: /opt/homebrew/bin/claude -p --model {model} --no-session-persistence
+- cli_input: stdin
+```
+
+### 3. Keep only the providers you use
+- During initialization: `tokeneff init --providers gemini` or `tokeneff setup-global --providers gemini,claude`
+- In an existing `tokeneff.md`: delete any `### <provider>` section you don't use, or set `- enabled: false` under it.
+
+### 4. Add local Ollama or a custom OpenAI-compatible provider
+Include `ollama` during init (`tokeneff init --providers gemini,codex,claude,ollama`), or append any new `### <name>` subsection under `## Providers`:
+```markdown
+### ollama
+- enabled: true
+- kind: ollama
+- clients: ollama
+- backend_priority: api, cli
+- cli_command: ollama run {model}
+- cli_input: stdin
+- api_base: http://localhost:11434/v1
+- api_key_env:
+- small: qwen2.5-coder:3b, llama3.2:3b
+- coding: qwen2.5-coder:14b
+- reasoning: deepseek-r1:32b
+
+### deepseek
+- enabled: true
+- kind: openai_compat
+- clients: deepseek
+- backend_priority: api
+- api_base: https://api.deepseek.com/v1
+- api_key_env: DEEPSEEK_API_KEY
+- small: deepseek-chat
+- coding: deepseek-chat
+- reasoning: deepseek-reasoner, deepseek-chat
+```
+
+### 5. Inherit global settings and override only specific fields
+By default, a project `tokeneff.md` **bypasses** `~/.tokeneff/tokeneff.md`. If you want a tiny project override that inherits everything else from your computer-level config, set `override_mode: merge`:
+```markdown
+## Settings
+- override_mode: merge
+- semantic_conflict_check: true
+```
+
+### 6. Tune compression and cross-conversation coordination
+Under `## Settings`:
+- `min_chars_for_llm`: Increase (e.g. `1500`) to skip `small`-model calls on medium outputs; decrease (e.g. `400`) to summarize more aggressively.
+- `lock_ttl_seconds`: Auto-expiry window for abandoned locks (`1800` = 30 min).
+- `release_on_stop`: Set `false` if you want a conversation to keep holding file locks across user turns until `tokeneff coord complete`.
+- `default_lock_mode`: `shared_intent` (allows concurrent edits in disjoint `region`s) or `exclusive` (strict 1-writer lock per file).
+- `semantic_conflict_check`: Set `true` to ask the `small` model whether two active missions on the same file are compatible before blocking.
+
+### 7. Apply and verify your changes
+Whenever you edit `tokeneff.md`, refresh generated `AGENTS.md` / `CLAUDE.md` / plugin docs and verify resolution:
+```bash
+tokeneff sync-docs
+tokeneff doctor
+tokeneff route read_logs --provider gemini
+tokeneff route read_logs --provider codex
+tokeneff route read_logs --provider claude
+```
+
+---
+
+## Everyday Usage & CLI Reference
+
+### Initialize a project
+
+```bash
+# Full setup in current directory (creates tokeneff.md, prepends AGENTS.md/CLAUDE.md safely, .tokeneff/.gitignore, and tool adapters):
+tokeneff init
+
+# Initialize in a specific folder with only Gemini & Claude enabled:
+tokeneff init /path/to/my-project --providers gemini,claude
+
+# Initialize a project that inherits ~/.tokeneff/tokeneff.md instead of creating a project override:
+tokeneff init /path/to/my-project --use-global
+```
+
+If you edit `tokeneff.md` later (for example, adding a new `### deepseek` provider), refresh `AGENTS.md`, `CLAUDE.md`, and plugin docs with:
+
+```bash
+tokeneff sync-docs
+```
+
+### Inspect effective config & environment
+
+```bash
+tokeneff doctor          # Shows active scope, tokeneff.md paths, detected CLIs, API keys, and rtk
+tokeneff config show     # Prints resolved merged configuration JSON and provenance
+tokeneff route read_logs --client claude-code
+tokeneff route read_tests --client codex
+tokeneff route architecture_plan --provider gemini
+```
+
+### Run commands & summarize logs with the `small` tier
+
+```bash
+# Run tests, strip noise (using rtk if installed), and summarize via small model:
+tokeneff run --provider claude -- pytest -v
+tokeneff run --client codex --focus "type errors" -- npm test
+
+# Summarize an existing log file or piped output:
+tokeneff summarize --provider gemini --file logs/server.log --focus "500 errors"
+cat build.log | tokeneff summarize --provider codex --stdin
+```
+
+---
+
+## Cross-Conversation Coordination Guide
+
+When you open two or more separate conversations in the same project (for example, Antigravity refactoring auth while Claude Code adds billing tests):
+
+1. **Automatic via Hooks** *(Antigravity, Claude Code & Gemini CLI)*:
+   - **`SessionStart`**: Registers the conversation (`conversationId` / `session_id`), provider, and initial prompt in `.tokeneff/coordination.db`, and injects a banner showing active peer conversations and locked files.
+   - **`PreToolUse` / `BeforeTool`** *(before file edits)*: Automatically checks `.tokeneff/coordination.db`.
+     - If the file is free → acquires an intent-aware lock and allows the edit.
+     - If another active conversation holds a conflicting lock → **blocks the edit** with the peer's mission and lock details.
+   - **`PostToolUse` / `AfterTool`**: Records `FILE_EDITED` in `.tokeneff/agent_log.jsonl` and refreshes the heartbeat.
+   - **`Stop` / `SessionEnd`**: Releases transient write locks when a turn finishes (`release_on_stop: true`), preventing idle chats from blocking peers. Dead/crashed sessions expire automatically after `lock_ttl_seconds` (default `1800`s).
+
+2. **Disjoint Region & Intent-Aware Parallelism**:
+   - In `shared_intent` mode (default), two conversations *can* edit the same file concurrently if they declare non-overlapping regions (e.g., `L10-40` vs `L80-120`, or `class Auth` vs `class Billing`) or if `semantic_conflict_check: true` clears their missions as compatible via the `small` model.
+
+3. **Manual Coordination CLI** *(useful for Codex CLI or scripting)*:
+
+```bash
+# Register a conversation's mission and expected scope:
+tokeneff coord register --agent conv-1 --tool codex --provider codex --mission "Update JWT expiry" --scope src/auth.py
+
+# Acquire a lock (or declare a specific region):
+tokeneff coord acquire --agent conv-1 --file src/auth.py --region "L10-55" --intent "Extend token TTL"
+
+# Wait for a peer to finish on a locked file:
+tokeneff coord wait --agent conv-2 --file src/auth.py --timeout 60
+
+# Inspect active agents, locks, and recent agent log:
+tokeneff coord status
+
+# Release locks and mark conversation finished:
+tokeneff coord complete --agent conv-1
+```
+
+All coordination events are mirrored to `.tokeneff/agent_log.jsonl` for easy inspection (`tail -n 20 .tokeneff/agent_log.jsonl`).
+
+---
+
+## Monitoring Efficiency & ROI (`tokeneff stats`)
+
+`tokeneff` records verifiable metrics automatically in `.tokeneff/coordination.db` (per project) and `~/.tokeneff/metrics.db` (global aggregate across projects).
+
+### View project stats
+
+```bash
+tokeneff stats
+tokeneff stats --days 7
+tokeneff stats --json
+```
+
+### View aggregate stats across all projects on your machine
+
+```bash
+tokeneff stats --global
+tokeneff stats --global --days 30
+```
+
+### Reset stats
+
+```bash
+tokeneff stats --reset
+tokeneff stats --global --reset
+```
+
+### What the metrics mean
+
+| Metric | How It Is Measured | Why It Matters |
+| :--- | :--- | :--- |
+| **`raw_chars` -> `returned_chars` (`reduction_pct`)** | Exact character count before compression/summarization vs. what is returned to the primary model. | Proves how much noise (passing tests, stack repetition, ANSI codes) never entered your expensive context window. |
+| **`est_tokens_saved`** | `max(0, round(raw_chars / 4) - round(returned_chars / 4))` | Concrete estimate of reasoning-model input tokens saved (~4 chars/token heuristic). |
+| **`offloaded_to_small_model`** | Number of large runs handled by your `small` tier (`gemini-3.5-flash-lite`, `gpt-6-luna`, `claude-haiku-5-5`, etc.). | Shows work successfully shifted from expensive models to fast/cheap models. |
+| **`zero_llm_runs`** | Runs below `min_chars_for_llm` (or deterministic fallback) answered without invoking any LLM. | Shows noisy output handled at zero token cost. |
+| **`fallback_retries`** | Extra attempts needed when a primary model was unavailable/rate-limited. | Helps you spot unreliable models in your ordered fallback list. |
+| **`conflicts_prevented`** | `CONFLICT_DETECTED` events where a hook or lock stopped two separate conversations from colliding on the same file. | Directly measures prevented merge conflicts and overwritten edits. |
+| **`sessions_by_provider`** | Active/historical conversations grouped by `provider/tool`. | Shows adoption across Antigravity, Claude Code, Codex, etc. |
+
+---
+
+## Per-Tool Integration Details
+
+Running `tokeneff init` and `tokeneff setup-global` are **non-destructive on existing files**:
+- If `AGENTS.md`, `CLAUDE.md`, or `GEMINI.md` already exists, `tokeneff` inserts its `<!-- tokeneff:start --> ... <!-- tokeneff:end -->` block at the **beginning** of the file so agents read it first while preserving all existing instructions below. Running `tokeneff sync-docs` updates only that marked block.
+- Existing `settings.json`, `.mcp.json`, `.claude.json`, `.cursor/mcp.json`, and `config.toml` files are merged idempotently without overwriting your existing hooks, MCP servers, or TOML settings.
+
+| Tool | Project-Level (`tokeneff init`) | Global-Level (`tokeneff setup-global`) |
+| :--- | :--- | :--- |
+| **Antigravity** | `.agents/plugins/tokeneff/` (plugin, `hooks.json`, `mcp_config.json`, `SKILL.md`) + `AGENTS.md` | `~/.gemini/config/plugins/tokeneff/` |
+| **Claude Code** | `CLAUDE.md`, `.mcp.json`, `.claude/settings.json` (`SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`) | `~/.claude/CLAUDE.md`, `~/.claude.json` (`mcpServers`), `~/.claude/settings.json` (`hooks`) |
+| **Codex CLI** | `AGENTS.md`, `.codex/config.toml` (`[mcp_servers.tokeneff]`) | `~/.codex/AGENTS.md`, `~/.codex/config.toml` (`[mcp_servers.tokeneff]`) |
+| **Gemini CLI** | `AGENTS.md`, `.gemini/settings.json` (`mcpServers` + `SessionStart`, `BeforeTool`, `AfterTool`, `SessionEnd`) | `~/.gemini/GEMINI.md`, `~/.gemini/settings.json` (`mcpServers` + `hooks`) |
+| **Cursor** | `.cursor/mcp.json`, `.cursor/rules/tokeneff.mdc` | `~/.cursor/mcp.json` |
+
+---
+
+## MCP Tools Reference
+
+When `tokeneff mcp` is connected, agents have access to 7 tools:
+
+- `tokeneff_route_resolve`: Resolve scope, provider, backend priority, subagent hints, and ordered model list for a task/tier.
+- `tokeneff_summarize`: Run a command, read a file, or take raw text and summarize via the provider's `small` tier.
+- `tokeneff_coord_register`: Register conversation mission and planned files.
+- `tokeneff_coord_acquire`: Request an intent-aware file lock (`shared_intent` or `exclusive`, optional `region`).
+- `tokeneff_coord_release`: Release one/all locks or mark the agent completed.
+- `tokeneff_coord_status`: View active agents, active locks, and recent log entries.
+- `tokeneff_stats`: Retrieve project or global token-efficiency and coordination metrics.
+
+---
+
+## Troubleshooting
+
+- **`tokeneff doctor` shows `cli=(claude found=False)` / `codex found=False` / `gemini found=False`**:
+  Make sure the CLI binary is on your `PATH`, or update `cli_command` in `tokeneff.md` to the full binary path (e.g., `/opt/homebrew/bin/claude -p --model {model} --no-session-persistence`). If you prefer API keys instead, set `backend_priority: api, cli` and export `GEMINI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`.
+- **A peer conversation crashed and left a file locked**:
+  Wait for `lock_ttl_seconds` (auto-expires), or run `tokeneff coord complete --agent <stuck-agent-id>`.
+- **Project config isn't taking effect**:
+  Run `tokeneff doctor` in the project directory to see which `tokeneff.md` (`project` vs `global`) was resolved.

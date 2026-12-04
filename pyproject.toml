@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tokeneff"
+version = "0.1.0"
+description = "Provider-keyed LLM tier routing (tokeneff.md) and cross-conversation file locking for AI coding workflows"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+keywords = ["llm", "tokens", "ai-coding", "mcp", "claude-code", "codex", "gemini"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Build Tools",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["ruff>=0.6.0", "build>=1.2.0", "twine>=5.0.0"]
+
+[project.urls]
+Homepage = "https://github.com/bolablg/token-eff"
+Repository = "https://github.com/bolablg/token-eff"
+Issues = "https://github.com/bolablg/token-eff/issues"
+
+[project.scripts]
+tokeneff = "tokeneff.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = ["E501"]
