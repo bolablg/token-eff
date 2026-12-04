@@ -32,7 +32,7 @@
 | Layer | Setup Required | How It Works |
 | :--- | :--- | :--- |
 | **Lite Mode** *(Zero-Install)* | Drop `AGENTS.md` + `tokeneff.md` into your repo (or `~/tokeneff.md`). | Agents read `tokeneff.md` directly and follow your provider's `small` / `coding` / `reasoning` model rules using native subagents. |
-| **Enforced Mode** *(Recommended)* | Install `tokeneff` (`pip install -e .`) and run `tokeneff init` (or `tokeneff setup-global`). | Adds `tokeneff run` / `tokeneff summarize`, lifecycle hooks (Antigravity, Claude Code, Gemini CLI), an MCP server (Antigravity, Claude Code, Codex, Gemini CLI, Cursor), **automatic zero-setup SQLite file locking** (`.tokeneff/coordination.db`), and **efficiency metrics** (`tokeneff stats`). |
+| **Enforced Mode** *(Recommended)* | Install `tokeneff` (`pip install tokeneff` or `pip install -e .`) and run `tokeneff init` (or `tokeneff setup-global`). | Adds `tokeneff run` / `tokeneff summarize`, lifecycle hooks (Antigravity, Claude Code, Gemini CLI), an MCP server (Antigravity, Claude Code, Codex, Gemini CLI, Cursor), **automatic zero-setup SQLite file locking** (`.tokeneff/coordination.db`), and **efficiency metrics** (`tokeneff stats`). |
 
 ---
 
@@ -40,12 +40,25 @@
 
 Requires **Python 3.9+** (zero third-party Python dependencies).
 
-### 1. Install the `tokeneff` CLI locally (editable install)
+### 1. Install the `tokeneff` CLI
+
+#### Option A: Install from PyPI *(recommended for users)*
 
 ```bash
-cd "/Volumes/Bolaji_SSD/LLM - Learning/tokeneff"
+pip install tokeneff
+# or isolated CLI install with pipx:
+pipx install tokeneff
+```
+
+#### Option B: Install from source *(for local development or latest branch)*
+
+```bash
+git clone https://github.com/bolablg/token-eff.git
+cd token-eff
 pip install -e .
 ```
+
+> Prefer not to modify system Python? Use `pipx install -e .` inside the cloned folder, or run directly without installing via `PYTHONPATH=src python3 -m tokeneff`.
 
 Verify installation:
 
@@ -53,8 +66,6 @@ Verify installation:
 tokeneff --version
 tokeneff doctor
 ```
-
-> If you don't want to install globally into system Python, you can use `pipx install -e .` or run directly via `PYTHONPATH=src python3 -m tokeneff`.
 
 ### 2. Optional: Set up computer-level defaults & global tool integrations
 
