@@ -1,4 +1,4 @@
-name: Staging CI (Unit & Integration Tests)
+name: Staging CI & Auto-Merge to Main
 
 on:
   push:
@@ -8,6 +8,10 @@ on:
     branches:
       - "staging"
       - "main"
+
+concurrency:
+  group: staging-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   test-matrix:
@@ -48,3 +52,24 @@ jobs:
         run: |
           python -m build
           twine check dist/*
+
+  auto-merge-to-main:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
+    needs: test-matrix
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Promote staging -> main
+        env:
+          GH_TOKEN: ${{ secrets.PROMOTE_TOKEN || github.token }}
+          REPO: ${{ github.repository }}
+          SOURCE: staging
+          TARGET: main
+          COMMIT_MSG: "chore: auto-merge staging into main (staging CI passed)"
+        run: bash .github/scripts/promote.sh
