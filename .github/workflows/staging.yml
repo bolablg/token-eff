@@ -16,7 +16,8 @@ permissions:
 jobs:
   test-matrix:
     if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/staging'
-    runs-on: ubuntu-latest
+    # setup-python provides the full Python 3.9–3.12 matrix on Ubuntu 24.04.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
