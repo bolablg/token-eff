@@ -33,13 +33,44 @@
 | Layer | Setup Required | How It Works |
 | :--- | :--- | :--- |
 | **Lite Mode** *(Zero-Install)* | Drop `AGENTS.md` + `tokeneff.md` into your repo (or `~/tokeneff.md`). | Agents read `tokeneff.md` directly and follow your provider's `small` / `coding` / `reasoning` model rules using native subagents. |
-| **Enforced Mode** *(Recommended)* | Install `tokeneff` (`pip install tokeneff` or `pip install -e .`) and run `tokeneff init` (or `tokeneff setup-global`). | Adds `tokeneff run` / `tokeneff summarize`, lifecycle hooks (Antigravity, Claude Code, Gemini CLI), an MCP server (Antigravity, Claude Code, Codex, Gemini CLI, Cursor), **automatic zero-setup SQLite file locking** (`.tokeneff/coordination.db`), and **efficiency metrics** (`tokeneff stats`). |
+| **Enforced Mode** *(Recommended)* | Install `tokeneff` (`pip install tokeneff` or `pip install -e .`) and run `tokeneff init` (or `tokeneff setup-global`). | Adds `tokeneff run` / `tokeneff summarize`, host-specific lifecycle hooks and an MCP server for supported tools, **automatic SQLite file locking** (`.tokeneff/coordination.db`), and **efficiency metrics** (`tokeneff stats`). |
 
 ---
 
 ## Installation
 
 Requires **Python 3.9+** (zero third-party Python dependencies).
+
+### Optional: Let your coding agent install and configure it
+
+Copy this prompt into Codex, Claude Code, Gemini CLI, Cursor, or Antigravity in the project you want to configure. The manual steps below remain available.
+
+```text
+Install and set up tokeneff for this project using the official repository:
+https://github.com/bolablg/token-eff
+
+Read its current README and follow the project instructions. Identify the coding
+host you are running in and select its client ID: codex, claude, gemini, cursor,
+or antigravity. If the host or project directory is unclear, ask me first.
+
+Install the current repository version with pipx (or a project virtual environment
+if pipx is unavailable) so the latest hook adapters are included. Ensure the
+tokeneff executable is available to the host's hook runner.
+
+Run `tokeneff init <project-directory> --clients <client-id>`. Preserve my existing
+model configuration, rules, MCP servers, and user hooks; do not use --force.
+Use the configured provider/client mapping in tokeneff.md. For Cursor, confirm
+which provider I want for model routing if the existing configuration is unclear.
+Configure only this project and this host unless I request other clients or
+computer-wide setup. If I request global setup, use
+`tokeneff setup-global --clients <client-id>` instead.
+
+Verify `tokeneff --version`, `tokeneff doctor`, and
+`tokeneff route read_logs --client <client-id>`. Inspect the generated hook and
+MCP configuration for this host. Report changed files and any remaining steps
+such as restarting the host, reviewing/trusting Codex hooks, or signing in to
+the provider CLI. Do not bypass the host's trust or permission controls.
+```
 
 ### 1. Install the `tokeneff` CLI
 
@@ -83,6 +114,21 @@ tokeneff setup-global --no-plugins   # only create ~/.tokeneff/tokeneff.md
 ```
 
 This safely prepends `<!-- tokeneff:start --> ... <!-- tokeneff:end -->` into existing global `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, and `~/.gemini/GEMINI.md` without overwriting your existing rules.
+
+### 3. Set up a project for your coding host
+
+```bash
+# Native hooks, MCP, and rules for one host (choose its client ID):
+tokeneff init . --clients codex
+tokeneff init . --clients claude
+tokeneff init . --clients gemini
+tokeneff init . --clients cursor
+
+# Or configure multiple hosts together:
+tokeneff init . --clients codex,claude,gemini,cursor
+```
+
+Hook setup is automatic for the selected clients. `--clients` selects the host's integration format; `--providers` selects the model providers included in `tokeneff.md`. Re-run setup to upgrade tokeneff's hooks while preserving other user hooks. Restart the host after setup; Codex also requires you to review and trust new or changed hooks through `/hooks` or desktop Settings > Hooks.
 
 ---
 
@@ -418,15 +464,21 @@ tokeneff stats --global --reset
 
 Running `tokeneff init` and `tokeneff setup-global` are **non-destructive on existing files**:
 - If `AGENTS.md`, `CLAUDE.md`, or `GEMINI.md` already exists, `tokeneff` inserts its `<!-- tokeneff:start --> ... <!-- tokeneff:end -->` block at the **beginning** of the file so agents read it first while preserving all existing instructions below. Running `tokeneff sync-docs` updates only that marked block.
-- Existing `settings.json`, `.mcp.json`, `.claude.json`, `.cursor/mcp.json`, and `config.toml` files are merged idempotently without overwriting your existing hooks, MCP servers, or TOML settings.
+- Existing `settings.json`, `hooks.json`, `.mcp.json`, `.claude.json`, `.cursor/mcp.json`, and `config.toml` files are merged idempotently without overwriting your existing user hooks, MCP servers, or TOML settings. Invalid JSON is preserved and reported for repair.
 
 | Tool | Project-Level (`tokeneff init`) | Global-Level (`tokeneff setup-global`) |
 | :--- | :--- | :--- |
 | **Antigravity** | `.agents/plugins/tokeneff/` (plugin, `hooks.json`, `mcp_config.json`, `SKILL.md`) + `AGENTS.md` | `~/.gemini/config/plugins/tokeneff/` |
-| **Claude Code** | `CLAUDE.md`, `.mcp.json`, `.claude/settings.json` (`SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`) | `~/.claude/CLAUDE.md`, `~/.claude.json` (`mcpServers`), `~/.claude/settings.json` (`hooks`) |
-| **Codex CLI** | `AGENTS.md`, `.codex/config.toml` (`[mcp_servers.tokeneff]`) | `~/.codex/AGENTS.md`, `~/.codex/config.toml` (`[mcp_servers.tokeneff]`) |
-| **Gemini CLI** | `AGENTS.md`, `.gemini/settings.json` (`mcpServers` + `SessionStart`, `BeforeTool`, `AfterTool`, `SessionEnd`) | `~/.gemini/GEMINI.md`, `~/.gemini/settings.json` (`mcpServers` + `hooks`) |
-| **Cursor** | `.cursor/mcp.json`, `.cursor/rules/tokeneff.mdc` | `~/.cursor/mcp.json` |
+| **Claude Code** | `CLAUDE.md`, `.mcp.json`, `.claude/settings.json` (`SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`, `SessionEnd`) | `~/.claude/CLAUDE.md`, `~/.claude.json` (`mcpServers`), `~/.claude/settings.json` (`hooks`) |
+| **Codex CLI / desktop** | `AGENTS.md`, `.codex/config.toml` (`[mcp_servers.tokeneff]`), `.codex/hooks.json` (`SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`, `SessionEnd`) | `~/.codex/AGENTS.md`, `~/.codex/config.toml`, `~/.codex/hooks.json` |
+| **Gemini CLI** | `AGENTS.md`, `GEMINI.md`, `.gemini/settings.json` (`mcpServers` + `SessionStart`, `BeforeTool`, `AfterTool`, `SessionEnd`; `hooksConfig.enabled: true`) | `~/.gemini/GEMINI.md`, `~/.gemini/settings.json` (`mcpServers` + `hooks`) |
+| **Cursor** | `.cursor/mcp.json`, `.cursor/rules/tokeneff.mdc`, `.cursor/hooks.json` (`version: 1`; `sessionStart`, `preToolUse`, `postToolUse`, `stop`, `sessionEnd`) | `~/.cursor/mcp.json`, `~/.cursor/hooks.json` |
+
+Native formats follow the [Claude Code hook reference](https://code.claude.com/docs/en/hooks), [Codex hook reference](https://developers.openai.com/codex/hooks), [Gemini CLI hook reference](https://geminicli.com/docs/hooks/reference/), and [Cursor hook reference](https://cursor.com/docs/agent/hooks). Use a host version that supports the listed events. Codex hooks require its normal trust review; Cursor cloud agents do not run the editor's session lifecycle hooks.
+
+Global Codex setup uses `$CODEX_HOME` when set, otherwise `~/.codex`. Avoid installing both global and project hooks for the same host unless you intend to run both; hosts can combine hooks from both scopes.
+
+Automatic locks cover the matched file edit tools: Claude `Edit`/`Write`/`MultiEdit`, Gemini `write_file`/`replace`, Codex `apply_patch` (including add, delete, and move paths), and Cursor `Write`/`Delete`. Arbitrary shell commands and other write-capable tools still require explicit MCP/CLI coordination. Hooks route through the client's configured provider mapping at runtime; Cursor's default mapping is `codex` and can be changed in `tokeneff.md`.
 
 ---
 
