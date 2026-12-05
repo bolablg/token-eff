@@ -22,6 +22,7 @@
 9. [Per-Tool Integration Details](#per-tool-integration-details)
 10. [MCP Tools Reference](#mcp-tools-reference)
 11. [Troubleshooting](#troubleshooting)
+12. [CI and PyPI releases](#ci-and-pypi-releases)
 
 ---
 
@@ -32,7 +33,7 @@
 | Layer | Setup Required | How It Works |
 | :--- | :--- | :--- |
 | **Lite Mode** *(Zero-Install)* | Drop `AGENTS.md` + `tokeneff.md` into your repo (or `~/tokeneff.md`). | Agents read `tokeneff.md` directly and follow your provider's `small` / `coding` / `reasoning` model rules using native subagents. |
-| **Enforced Mode** *(Recommended)* | Install `tokeneff` (`pip install -e .`) and run `tokeneff init` (or `tokeneff setup-global`). | Adds `tokeneff run` / `tokeneff summarize`, lifecycle hooks (Antigravity, Claude Code, Gemini CLI), an MCP server (Antigravity, Claude Code, Codex, Gemini CLI, Cursor), **automatic zero-setup SQLite file locking** (`.tokeneff/coordination.db`), and **efficiency metrics** (`tokeneff stats`). |
+| **Enforced Mode** *(Recommended)* | Install `tokeneff` (`pip install tokeneff` or `pip install -e .`) and run `tokeneff init` (or `tokeneff setup-global`). | Adds `tokeneff run` / `tokeneff summarize`, lifecycle hooks (Antigravity, Claude Code, Gemini CLI), an MCP server (Antigravity, Claude Code, Codex, Gemini CLI, Cursor), **automatic zero-setup SQLite file locking** (`.tokeneff/coordination.db`), and **efficiency metrics** (`tokeneff stats`). |
 
 ---
 
@@ -40,12 +41,25 @@
 
 Requires **Python 3.9+** (zero third-party Python dependencies).
 
-### 1. Install the `tokeneff` CLI locally (editable install)
+### 1. Install the `tokeneff` CLI
+
+#### Option A: Install from PyPI *(recommended for users)*
 
 ```bash
-cd "/Volumes/Bolaji_SSD/LLM - Learning/tokeneff"
+pip install tokeneff
+# or isolated CLI install with pipx:
+pipx install tokeneff
+```
+
+#### Option B: Install from source *(for local development or latest branch)*
+
+```bash
+git clone https://github.com/bolablg/token-eff.git
+cd token-eff
 pip install -e .
 ```
+
+> Prefer not to modify system Python? Use `pipx install -e .` inside the cloned folder, or run directly without installing via `PYTHONPATH=src python3 -m tokeneff`.
 
 Verify installation:
 
@@ -53,8 +67,6 @@ Verify installation:
 tokeneff --version
 tokeneff doctor
 ```
-
-> If you don't want to install globally into system Python, you can use `pipx install -e .` or run directly via `PYTHONPATH=src python3 -m tokeneff`.
 
 ### 2. Optional: Set up computer-level defaults & global tool integrations
 
@@ -440,3 +452,13 @@ When `tokeneff mcp` is connected, agents have access to 7 tools:
   Wait for `lock_ttl_seconds` (auto-expires), or run `tokeneff coord complete --agent <stuck-agent-id>`.
 - **Project config isn't taking effect**:
   Run `tokeneff doctor` in the project directory to see which `tokeneff.md` (`project` vs `global`) was resolved.
+
+## CI and PyPI releases
+
+A push to a `dev-*` branch runs lint and tests. A passing commit merges into `staging`, where Python 3.9–3.12 run the full suite and Python 3.11 builds the distributions. Passing staging commits merge into `main`, triggering the PyPI workflow. Pull requests run checks only. If concurrent promotions displace a pending branch, or a configuration fix clears a failure, run the corresponding workflow from its source branch in the Actions tab.
+
+Store a repository-scoped personal access token as the Actions secret `PROMOTE_TOKEN`. Its owner needs permission to merge directly into both target branches. Grant **Contents: Read and write** and, for changes to workflow files, **Workflows: Read and write**. Pushes made with this token trigger downstream workflows. If a branch requires a pull request, complete promotion through its normal review process.
+
+For the first release, register a pending Trusted Publisher for project `tokeneff` on PyPI. For an existing project, use its Publishing settings. Enter owner `bolablg`, repository `token-eff`, workflow filename `publish-pypi.yml`, and environment `pypi`. The GitHub Actions publish job uses that environment and obtains a short-lived credential through OIDC. Leave `PYPI_API_TOKEN` unset.
+
+Bump the version in `pyproject.toml` for each new release. A push to `main` publishes the distributions automatically. You can also dispatch publishing from `main` or push a tag such as `v0.1.0` for a commit already on `main`. The tag must match the package version. Repeat runs skip files already present on PyPI.

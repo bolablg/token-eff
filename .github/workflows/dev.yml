@@ -1,4 +1,4 @@
-name: Dev Checks (Format & Lint)
+name: Dev Checks & Auto-Merge to Staging
 
 on:
   push:
@@ -8,10 +8,18 @@ on:
     branches:
       - "dev-*"
       - "staging"
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   format-and-lint:
+    if: github.event_name != 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/dev-')
     runs-on: ubuntu-latest
+    concurrency:
+      group: dev-checks-${{ github.ref }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v4
 
@@ -32,3 +40,25 @@ jobs:
         env:
           PYTHONPATH: src
         run: python -m unittest discover -s tests -p "test_*.py" -v
+
+  auto-merge-to-staging:
+    if: github.event_name != 'pull_request' && startsWith(github.ref, 'refs/heads/dev-')
+    needs: format-and-lint
+    runs-on: ubuntu-latest
+    concurrency:
+      group: promote-to-staging
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Promote ${{ github.ref_name }} -> staging
+        env:
+          GH_TOKEN: ${{ secrets.PROMOTE_TOKEN }}
+          REPO: ${{ github.repository }}
+          SOURCE: ${{ github.ref_name }}
+          SOURCE_SHA: ${{ github.sha }}
+          TARGET: staging
+          COMMIT_MSG: "chore: auto-merge ${{ github.ref_name }} into staging (dev checks passed)"
+        run: bash .github/scripts/promote.sh
