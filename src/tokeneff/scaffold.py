@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shlex
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -42,16 +45,16 @@ def _resolve_runner() -> Tuple[str, List[str]]:
     """Return (executable, prefix_args) for invoking tokeneff reliably."""
     on_path = shutil.which("tokeneff")
     if on_path:
-        return "tokeneff", []
+        return on_path, []
     return sys.executable, ["-m", "tokeneff"]
 
 
-def _hook_cmd(event: str, client: str, provider: Optional[str] = None) -> str:
+def _hook_cmd(event: str, client: str) -> str:
     exe, prefix = _resolve_runner()
-    env_prefix = f"TOKENEFF_PROVIDER={provider} " if provider else ""
-    if prefix:
-        return f'{env_prefix}"{exe}" {" ".join(prefix)} hook {event} --client {client}'
-    return f"{env_prefix}{exe} hook {event} --client {client}"
+    # Resolve routing from the host's client mapping at runtime, including custom
+    # providers. Inline POSIX environment assignments also break Windows hooks.
+    args = [exe, *prefix, "hook", event, "--client", client]
+    return subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
 
 
 def render_agents_md(cfg: Dict[str, Any]) -> str:
@@ -189,16 +192,21 @@ def _upsert_codex_toml(path: Path) -> str:
     return f"updated: {path}"
 
 
-def _merge_json_file(path: Path, patch: Dict[str, Any]) -> str:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    existing: Dict[str, Any] = {}
+def _read_json_object(path: Path) -> Dict[str, Any]:
     if path.is_file():
         try:
             loaded = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                existing = loaded
-        except json.JSONDecodeError:
-            existing = {}
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Cannot merge invalid JSON in {path}; repair it and rerun setup.") from exc
+        if not isinstance(loaded, dict):
+            raise ValueError(f"Expected a JSON object in {path}; existing file was preserved.")
+        return loaded
+    return {}
+
+
+def _merge_json_file(path: Path, patch: Dict[str, Any]) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = _read_json_object(path)
 
     def deep_update(dst: Dict[str, Any], src: Dict[str, Any]) -> Dict[str, Any]:
         for k, v in src.items():
@@ -213,30 +221,37 @@ def _merge_json_file(path: Path, patch: Dict[str, Any]) -> str:
     return f"updated: {path}"
 
 
-def _is_tokeneff_hook_entry(entry: Any) -> bool:
-    if not isinstance(entry, dict):
+def _is_tokeneff_hook_handler(handler: Any) -> bool:
+    if not isinstance(handler, dict):
         return False
-    for h in entry.get("hooks") or []:
-        if isinstance(h, dict) and "tokeneff" in str(h.get("command") or ""):
-            return True
-    return False
+    # Recognize our CLI invocation, not arbitrary user scripts mentioning tokeneff.
+    try:
+        parts = shlex.split(str(handler.get("command") or ""), posix=os.name != "nt")
+    except ValueError:
+        return False
+    if parts and parts[0] == "env":
+        parts.pop(0)
+    while parts and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", parts[0]):
+        parts.pop(0)
+    parts = [part.strip('"') if os.name == "nt" else part for part in parts]
+    if not parts:
+        return False
+    executable = parts[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if executable in ("tokeneff", "tokeneff.exe"):
+        return parts[1:2] == ["hook"]
+    return executable.startswith(("python", "pypy")) and parts[1:4] == ["-m", "tokeneff", "hook"]
 
 
 def _merge_hooks_json(
     path: Path,
     hooks_map: Dict[str, List[Dict[str, Any]]],
     extra_top_level: Optional[Dict[str, Any]] = None,
+    *,
+    hook_namespace: str = "hooks",
 ) -> str:
     """Merge hook groups idempotently into settings.json without clobbering user hooks."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    existing: Dict[str, Any] = {}
-    if path.is_file():
-        try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                existing = loaded
-        except json.JSONDecodeError:
-            existing = {}
+    existing = _read_json_object(path)
 
     if extra_top_level:
         for k, v in extra_top_level.items():
@@ -245,16 +260,26 @@ def _merge_hooks_json(
             else:
                 existing[k] = v
 
-    cur_hooks = existing.setdefault("hooks", {})
+    cur_hooks = existing.setdefault(hook_namespace, {})
     if not isinstance(cur_hooks, dict):
-        cur_hooks = {}
-        existing["hooks"] = cur_hooks
+        raise ValueError(f"Expected a hooks object in {path}; existing file was preserved.")
 
     for event_name, new_entries in hooks_map.items():
         prev_list = cur_hooks.get(event_name)
-        if not isinstance(prev_list, list):
+        if prev_list is None:
             prev_list = []
-        cleaned = [e for e in prev_list if not _is_tokeneff_hook_entry(e)]
+        if not isinstance(prev_list, list):
+            raise ValueError(f"Expected a hook list for {event_name} in {path}; existing file was preserved.")
+        cleaned = []
+        for entry in prev_list:
+            if _is_tokeneff_hook_handler(entry):
+                continue  # Cursor uses flat command handlers.
+            if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
+                handlers = [h for h in entry["hooks"] if not _is_tokeneff_hook_handler(h)]
+                if not handlers and entry["hooks"]:
+                    continue
+                entry = {**entry, "hooks": handlers}
+            cleaned.append(entry)
         cur_hooks[event_name] = [*cleaned, *new_entries]
 
     path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
@@ -277,13 +302,13 @@ def _antigravity_hooks_payload() -> Dict[str, Any]:
     return {
         "tokeneff-coordination": {
             "SessionStart": [
-                {"type": "command", "command": _hook_cmd("SessionStart", "antigravity", "gemini"), "timeout": 10}
+                {"type": "command", "command": _hook_cmd("SessionStart", "antigravity"), "timeout": 10}
             ],
             "PreToolUse": [
                 {
                     "matcher": write_matcher,
                     "hooks": [
-                        {"type": "command", "command": _hook_cmd("PreToolUse", "antigravity", "gemini"), "timeout": 15}
+                        {"type": "command", "command": _hook_cmd("PreToolUse", "antigravity"), "timeout": 15}
                     ],
                 }
             ],
@@ -291,12 +316,12 @@ def _antigravity_hooks_payload() -> Dict[str, Any]:
                 {
                     "matcher": write_matcher,
                     "hooks": [
-                        {"type": "command", "command": _hook_cmd("PostToolUse", "antigravity", "gemini"), "timeout": 10}
+                        {"type": "command", "command": _hook_cmd("PostToolUse", "antigravity"), "timeout": 10}
                     ],
                 }
             ],
             "Stop": [
-                {"type": "command", "command": _hook_cmd("Stop", "antigravity", "gemini"), "timeout": 10}
+                {"type": "command", "command": _hook_cmd("Stop", "antigravity"), "timeout": 10}
             ],
         }
     }
@@ -307,7 +332,7 @@ def _claude_hooks_map() -> Dict[str, List[Dict[str, Any]]]:
         "SessionStart": [
             {
                 "hooks": [
-                    {"type": "command", "command": _hook_cmd("SessionStart", "claude", "claude"), "timeout": 10}
+                    {"type": "command", "command": _hook_cmd("SessionStart", "claude"), "timeout": 10}
                 ]
             }
         ],
@@ -315,7 +340,7 @@ def _claude_hooks_map() -> Dict[str, List[Dict[str, Any]]]:
             {
                 "matcher": "Edit|Write|MultiEdit",
                 "hooks": [
-                    {"type": "command", "command": _hook_cmd("PreToolUse", "claude", "claude"), "timeout": 15}
+                    {"type": "command", "command": _hook_cmd("PreToolUse", "claude"), "timeout": 15}
                 ],
             }
         ],
@@ -323,17 +348,46 @@ def _claude_hooks_map() -> Dict[str, List[Dict[str, Any]]]:
             {
                 "matcher": "Edit|Write|MultiEdit",
                 "hooks": [
-                    {"type": "command", "command": _hook_cmd("PostToolUse", "claude", "claude"), "timeout": 10}
+                    {"type": "command", "command": _hook_cmd("PostToolUse", "claude"), "timeout": 10}
                 ],
             }
         ],
         "Stop": [
             {
                 "hooks": [
-                    {"type": "command", "command": _hook_cmd("Stop", "claude", "claude"), "timeout": 10}
+                    {"type": "command", "command": _hook_cmd("Stop", "claude"), "timeout": 10}
                 ]
             }
         ],
+        "SessionEnd": [
+            {"hooks": [{"type": "command", "command": _hook_cmd("SessionEnd", "claude"), "timeout": 3}]}
+        ],
+    }
+
+
+def _codex_hooks_map() -> Dict[str, List[Dict[str, Any]]]:
+    # Codex accepts Claude-style groups but has its own host/tool vocabulary.
+    return {
+        event: [{
+            **({"matcher": "^(apply_patch|Edit|Write)$"} if event in ("PreToolUse", "PostToolUse") else {}),
+            "hooks": [{
+                "type": "command",
+                "command": _hook_cmd(event, "codex"),
+                "timeout": 3 if event == "SessionEnd" else 10,
+            }],
+        }]
+        for event in ("SessionStart", "PreToolUse", "PostToolUse", "Stop", "SessionEnd")
+    }
+
+
+def _cursor_hooks_map() -> Dict[str, List[Dict[str, Any]]]:
+    # Cursor handlers are flat commands (no nested hooks/type fields).
+    return {
+        event: [{
+            "command": _hook_cmd(event, "cursor"),
+            **({"matcher": "^(Write|Delete)$"} if event in ("preToolUse", "postToolUse") else {}),
+        }]
+        for event in ("sessionStart", "preToolUse", "postToolUse", "stop", "sessionEnd")
     }
 
 
@@ -345,7 +399,7 @@ def _gemini_hooks_map() -> Dict[str, List[Dict[str, Any]]]:
                     {
                         "name": "tokeneff-session-start",
                         "type": "command",
-                        "command": _hook_cmd("SessionStart", "gemini", "gemini"),
+                        "command": _hook_cmd("SessionStart", "gemini"),
                         "timeout": 10000,
                     }
                 ]
@@ -358,7 +412,7 @@ def _gemini_hooks_map() -> Dict[str, List[Dict[str, Any]]]:
                     {
                         "name": "tokeneff-before-tool",
                         "type": "command",
-                        "command": _hook_cmd("BeforeTool", "gemini", "gemini"),
+                        "command": _hook_cmd("BeforeTool", "gemini"),
                         "timeout": 15000,
                     }
                 ],
@@ -371,7 +425,7 @@ def _gemini_hooks_map() -> Dict[str, List[Dict[str, Any]]]:
                     {
                         "name": "tokeneff-after-tool",
                         "type": "command",
-                        "command": _hook_cmd("AfterTool", "gemini", "gemini"),
+                        "command": _hook_cmd("AfterTool", "gemini"),
                         "timeout": 10000,
                     }
                 ],
@@ -383,7 +437,7 @@ def _gemini_hooks_map() -> Dict[str, List[Dict[str, Any]]]:
                     {
                         "name": "tokeneff-session-end",
                         "type": "command",
-                        "command": _hook_cmd("SessionEnd", "gemini", "gemini"),
+                        "command": _hook_cmd("SessionEnd", "gemini"),
                         "timeout": 10000,
                     }
                 ]
@@ -404,7 +458,11 @@ def _write_antigravity_plugin(plugin_dir: Path, cfg: Dict[str, Any], force: bool
             force=force,
         )
     )
-    out.append(_write_json_if_needed(plugin_dir / "hooks.json", _antigravity_hooks_payload(), force=force))
+    out.append(_merge_hooks_json(
+        plugin_dir / "hooks.json",
+        _antigravity_hooks_payload()["tokeneff-coordination"],
+        hook_namespace="tokeneff-coordination",
+    ))
     out.append(
         _write_json_if_needed(
             plugin_dir / "mcp_config.json",
@@ -468,8 +526,12 @@ def setup_global(
         )
 
     if "codex" in selected:
-        results.append(_upsert_marked_block(user_home / ".codex" / "AGENTS.md", agents_md))
-        results.append(_upsert_codex_toml(user_home / ".codex" / "config.toml"))
+        codex_home = Path(os.environ.get("CODEX_HOME") or user_home / ".codex") if home_dir is None else user_home / ".codex"
+        codex_home = codex_home.expanduser().resolve()
+        results.append(_upsert_marked_block(codex_home / "AGENTS.md", agents_md))
+        results.append(_upsert_codex_toml(codex_home / "config.toml"))
+        results.append(_merge_hooks_json(codex_home / "hooks.json", _codex_hooks_map()))
+        results.append("Codex: restart and review/trust tokeneff hooks with /hooks (Settings > Hooks in desktop).")
 
     if "gemini" in selected:
         results.append(_upsert_marked_block(user_home / ".gemini" / "GEMINI.md", agents_md))
@@ -483,11 +545,12 @@ def setup_global(
             _merge_hooks_json(
                 user_home / ".gemini" / "settings.json",
                 _gemini_hooks_map(),
-                extra_top_level={"tools": {"enableHooks": True}},
+                extra_top_level={"hooksConfig": {"enabled": True}},
             )
         )
 
     if "cursor" in selected:
+        results.append(_merge_hooks_json(user_home / ".cursor" / "hooks.json", _cursor_hooks_map(), {"version": 1}))
         results.append(
             _merge_json_file(
                 user_home / ".cursor" / "mcp.json",
@@ -587,8 +650,11 @@ def init_project(
 
     if "codex" in selected_clients:
         results.append(_upsert_codex_toml(root / ".codex" / "config.toml"))
+        results.append(_merge_hooks_json(root / ".codex" / "hooks.json", _codex_hooks_map()))
+        results.append("Codex: restart and review/trust tokeneff hooks with /hooks (Settings > Hooks in desktop).")
 
     if "cursor" in selected_clients:
+        results.append(_merge_hooks_json(root / ".cursor" / "hooks.json", _cursor_hooks_map(), {"version": 1}))
         results.append(
             _merge_json_file(
                 root / ".cursor" / "mcp.json", {"mcpServers": {"tokeneff": _mcp_server_entry("codex")}}
@@ -599,6 +665,7 @@ def init_project(
         )
 
     if "gemini" in selected_clients:
+        results.append(_upsert_marked_block(root / "GEMINI.md", agents_md))
         results.append(
             _merge_json_file(
                 root / ".gemini" / "settings.json", {"mcpServers": {"tokeneff": _mcp_server_entry("gemini")}}
@@ -608,7 +675,7 @@ def init_project(
             _merge_hooks_json(
                 root / ".gemini" / "settings.json",
                 _gemini_hooks_map(),
-                extra_top_level={"tools": {"enableHooks": True}},
+                extra_top_level={"hooksConfig": {"enabled": True}},
             )
         )
 

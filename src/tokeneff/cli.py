@@ -176,8 +176,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     # hook
     p_hook = sub.add_parser("hook", help="Handle lifecycle hook JSON on stdin/stdout.")
-    p_hook.add_argument("event", help="SessionStart | PreToolUse | PostToolUse | Stop")
-    p_hook.add_argument("--client", default="antigravity", choices=["antigravity", "claude", "codex", "gemini"])
+    p_hook.add_argument("event", help="Host lifecycle event (e.g. SessionStart, BeforeTool, preToolUse, SessionEnd).")
+    p_hook.add_argument("--client", default="antigravity", choices=list(ALL_CLIENTS))
 
     # mcp
     sub.add_parser("mcp", help="Run the stdio MCP server.")

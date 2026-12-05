@@ -1,4 +1,4 @@
-"""Lifecycle hook handlers for Antigravity, Claude Code, Codex, and Gemini CLI."""
+"""Native lifecycle hook protocols for supported coding hosts."""
 
 from __future__ import annotations
 
@@ -14,18 +14,18 @@ from tokeneff.router import resolve_candidates
 
 
 def _extract_agent_id(payload: Dict[str, Any]) -> str:
-    for key in ("conversationId", "session_id", "sessionId", "agent_id"):
+    for key in ("conversation_id", "conversationId", "session_id", "sessionId", "agent_id"):
         val = str(payload.get(key) or "").strip()
         if val:
             return val
-    return "default-session"
+    return ""
 
 
 def _extract_cwd(payload: Dict[str, Any]) -> Path:
     cwd = str(payload.get("cwd") or "").strip()
     if cwd:
         return Path(cwd).expanduser().resolve()
-    ws = payload.get("workspacePaths")
+    ws = payload.get("workspace_roots") or payload.get("workspacePaths")
     if isinstance(ws, list) and ws:
         return Path(str(ws[0])).expanduser().resolve()
     return Path.cwd().resolve()
@@ -48,32 +48,56 @@ def _extract_tool_args(payload: Dict[str, Any]) -> Dict[str, Any]:
     return {}
 
 
-def _extract_file_paths(args: Dict[str, Any]) -> List[str]:
+def _extract_file_paths(args: Dict[str, Any], tool_name: str = "") -> List[str]:
     paths: List[str] = []
-    for key in ("Path", "TargetFile", "file_path", "path", "target_file", "filename"):
+    for key in ("Path", "TargetFile", "file_path", "filePath", "path", "target_file", "filename"):
         val = args.get(key)
         if isinstance(val, str) and val.strip():
             paths.append(val.strip())
-    for key in ("paths", "TargetFiles", "files"):
+    for key in ("paths", "file_paths", "TargetFiles", "files"):
         val = args.get(key)
         if isinstance(val, list):
             for item in val:
                 if isinstance(item, str) and item.strip():
                     paths.append(item.strip())
-    return paths
+    # Codex sends the apply_patch text as tool_input.command. Headers are the
+    # only paths to lock; never infer file writes by parsing arbitrary shell code.
+    if tool_name == "apply_patch":
+        patch = args.get("command") or args.get("patch") or args.get("input")
+        if isinstance(patch, str) and patch.startswith("*** Begin Patch"):
+            for line in patch.splitlines():
+                if line == "*** End Patch":
+                    break
+                for prefix in ("*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "):
+                    if line.startswith(prefix):
+                        path = line[len(prefix):].strip()
+                        if path:
+                            paths.append(path)
+    return list(dict.fromkeys(paths))
 
 
 def _allow_response(event_norm: str, client_norm: str) -> Dict[str, Any]:
     if event_norm in ("pretooluse", "pre_tool_use", "beforetool", "before_tool"):
-        if client_norm == "claude":
-            return {
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "allow",
-                }
-            }
+        if client_norm in ("claude", "codex"):
+            # No coordination objection. Let the host's normal permission policy
+            # and other hooks decide whether this operation may proceed.
+            return {}
+        if client_norm == "cursor":
+            return {"permission": "allow"}
         return {"decision": "allow"}
     return {}
+
+
+def _deny_response(client: str, reason: str) -> Dict[str, Any]:
+    if client in ("claude", "codex"):
+        return {"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }}
+    if client == "cursor":
+        return {"permission": "deny", "user_message": reason, "agent_message": reason}
+    return {"decision": "deny", "reason": reason}
 
 
 def _build_session_banner(
@@ -133,6 +157,11 @@ def handle_hook(
     if os.environ.get("TOKENEFF_CHILD") == "1":
         return _allow_response(event_norm, client_norm)
 
+    # Never share locks across unrelated requests lacking a session identity.
+    agent_id = _extract_agent_id(payload)
+    if not agent_id:
+        return _allow_response(event_norm, client_norm)
+
     cwd = _extract_cwd(payload)
     resolved_cfg = load_config(cwd)
     project_root = resolved_cfg.project_root or find_project_root(cwd) or cwd
@@ -147,19 +176,20 @@ def handle_hook(
         return _allow_response(event_norm, client_norm)
 
     coord = Coordinator(project_root, resolved_cfg=resolved_cfg)
-    agent_id = _extract_agent_id(payload)
     mission = str(payload.get("lastUserInput") or payload.get("prompt") or "").strip()[:300]
 
     if event_norm in ("sessionstart", "session_start"):
         coord.register_agent(agent_id, tool=client_norm, provider=provider, mission=mission)
         banner = _build_session_banner(resolved_cfg, coord, agent_id, provider)
-        if client_norm == "claude":
+        if client_norm in ("claude", "codex"):
             return {
                 "hookSpecificOutput": {
                     "hookEventName": "SessionStart",
                     "additionalContext": banner,
                 }
             }
+        if client_norm == "cursor":
+            return {"additional_context": banner}
         if client_norm == "gemini":
             return {
                 "systemMessage": banner,
@@ -173,37 +203,32 @@ def handle_hook(
     if event_norm in ("pretooluse", "pre_tool_use", "beforetool", "before_tool"):
         args = _extract_tool_args(payload)
         tool_name = _extract_tool_name(payload)
-        paths = _extract_file_paths(args)
+        paths = _extract_file_paths(args, tool_name)
         if not paths:
             return _allow_response(event_norm, client_norm)
 
         for p in paths:
+            # Host paths are relative to the tool's cwd, which can be a project
+            # subdirectory rather than the coordination database root.
+            file_path = str((cwd / p).resolve())
             decision = coord.acquire_lock(
                 agent_id,
-                p,
+                file_path,
                 intent=f"tool={tool_name}",
                 mission=mission,
                 tool=client_norm,
                 provider=provider,
             )
             if not decision.allowed:
-                if client_norm == "claude":
-                    return {
-                        "hookSpecificOutput": {
-                            "hookEventName": "PreToolUse",
-                            "permissionDecision": "deny",
-                            "permissionDecisionReason": decision.reason,
-                        }
-                    }
-                return {"decision": "deny", "reason": decision.reason}
+                return _deny_response(client_norm, decision.reason)
 
         return _allow_response(event_norm, client_norm)
 
     if event_norm in ("posttooluse", "post_tool_use", "aftertool", "after_tool"):
         args = _extract_tool_args(payload)
         tool_name = _extract_tool_name(payload)
-        for p in _extract_file_paths(args):
-            coord.record_edit(agent_id, p, detail=f"tool={tool_name}")
+        for p in _extract_file_paths(args, tool_name):
+            coord.record_edit(agent_id, str((cwd / p).resolve()), detail=f"tool={tool_name}")
         return {}
 
     if event_norm in ("stop", "sessionend", "session_end"):
