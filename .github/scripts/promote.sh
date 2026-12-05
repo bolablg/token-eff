@@ -1,32 +1,37 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+: "${GH_TOKEN:?Set the PROMOTE_TOKEN repository Actions secret to a token with write access to the target branch.}"
 : "${REPO:?REPO is required}"
 : "${SOURCE:?SOURCE is required}"
+: "${SOURCE_SHA:?SOURCE_SHA is required}"
 : "${TARGET:?TARGET is required}"
 : "${COMMIT_MSG:?COMMIT_MSG is required}"
 
-ahead=$(gh api "repos/${REPO}/compare/${TARGET}...${SOURCE}" --jq '.ahead_by')
-if [ "$ahead" = "0" ]; then
-  echo "No new commits to merge from ${SOURCE} into ${TARGET}."
+source_path=$(jq -nr --arg name "$SOURCE" '$name | @uri')
+tip=$(gh api "repos/${REPO}/git/ref/heads/${source_path}" --jq '.object.sha')
+if [[ "$tip" != "$SOURCE_SHA" ]]; then
+  echo "Skipping superseded run for ${SOURCE_SHA}. The tip of ${SOURCE} is now ${tip}."
   exit 0
 fi
 
-if gh api -X POST "repos/${REPO}/merges" \
+if merge_sha=$(gh api -X POST "repos/${REPO}/merges" \
   -f base="${TARGET}" \
-  -f head="${SOURCE}" \
-  -f commit_message="${COMMIT_MSG}"; then
-  echo "Merged ${SOURCE} into ${TARGET} via GitHub Merge API."
+  -f head="${SOURCE_SHA}" \
+  -f commit_message="${COMMIT_MSG}" --jq '.sha'); then
+  if [[ -n "$merge_sha" ]]; then
+    echo "Merged ${SOURCE_SHA} into ${TARGET} at ${merge_sha}."
+  else
+    echo "${TARGET} already contains ${SOURCE_SHA}."
+  fi
   exit 0
 fi
 
-echo "Direct merge not permitted (likely branch protection); falling back to PR auto-merge."
-pr_num=$(gh pr list --repo "${REPO}" --base "${TARGET}" --head "${SOURCE}" --state open --json number --jq '.[0].number // empty')
-if [ -z "$pr_num" ]; then
-  pr_url=$(gh pr create --repo "${REPO}" --base "${TARGET}" --head "${SOURCE}" \
-    --title "Auto-promote: ${SOURCE} -> ${TARGET}" \
-    --body "${COMMIT_MSG}")
-  pr_num=$(echo "$pr_url" | grep -oE '[0-9]+$')
+# The server may have completed the merge before the client lost the response.
+if ahead=$(gh api "repos/${REPO}/compare/${TARGET}...${SOURCE_SHA}" --jq '.ahead_by') && [[ "$ahead" = "0" ]]; then
+  echo "Confirmed that ${TARGET} contains ${SOURCE_SHA}."
+  exit 0
 fi
 
-gh pr merge "${pr_num}" --repo "${REPO}" --merge --auto || gh pr merge "${pr_num}" --repo "${REPO}" --merge
+echo "::error::Could not confirm promotion of ${SOURCE_SHA} to ${TARGET}. Check the API error above and the target branch before rerunning."
+exit 1

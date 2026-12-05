@@ -99,7 +99,7 @@ def _build_session_banner(
 
     status = coord.get_status(log_limit=5)
     peers = [a for a in status["active_agents"] if a["agent_id"] != agent_id]
-    peer_locks = [l for l in status["active_locks"] if l["agent_id"] != agent_id]
+    peer_locks = [lock for lock in status["active_locks"] if lock["agent_id"] != agent_id]
 
     lines = [
         f"[tokeneff] scope={resolved_cfg.source_scope} provider={provider} backends=[{backends}] small=[{small_models}]",

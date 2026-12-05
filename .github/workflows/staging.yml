@@ -8,18 +8,19 @@ on:
     branches:
       - "staging"
       - "main"
+  workflow_dispatch:
 
-concurrency:
-  group: staging-${{ github.ref }}
-  cancel-in-progress: false
+permissions:
+  contents: read
 
 jobs:
   test-matrix:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/staging'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.11", "3.12"]
+        python-version: ["3.9", "3.10", "3.11", "3.12"]
 
     steps:
       - uses: actions/checkout@v4
@@ -36,16 +37,10 @@ jobs:
       - name: Verify CLI entrypoint
         run: tokeneff --version && tokeneff doctor
 
-      - name: Run unit tests
+      - name: Run unit and integration tests
         env:
           PYTHONPATH: src
-        run: |
-          python -m unittest tests/test_config.py tests/test_md_config.py tests/test_router.py tests/test_compressor.py tests/test_coord.py tests/test_hooks.py tests/test_mcp.py tests/test_metrics.py tests/test_scaffold.py -v
-
-      - name: Run end-to-end integration tests
-        env:
-          PYTHONPATH: src
-        run: python -m unittest tests/test_integration.py -v
+        run: python -m unittest discover -s tests -v
 
       - name: Build and validate distribution package
         if: matrix.python-version == '3.11'
@@ -54,12 +49,12 @@ jobs:
           twine check dist/*
 
   auto-merge-to-main:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/staging'
     needs: test-matrix
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: write
+    concurrency:
+      group: promote-to-main
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
@@ -67,9 +62,10 @@ jobs:
 
       - name: Promote staging -> main
         env:
-          GH_TOKEN: ${{ secrets.PROMOTE_TOKEN || github.token }}
+          GH_TOKEN: ${{ secrets.PROMOTE_TOKEN }}
           REPO: ${{ github.repository }}
           SOURCE: staging
+          SOURCE_SHA: ${{ github.sha }}
           TARGET: main
           COMMIT_MSG: "chore: auto-merge staging into main (staging CI passed)"
         run: bash .github/scripts/promote.sh
