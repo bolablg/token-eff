@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from tokeneff.config import CONFIG_DIR_NAME, ResolvedConfig, load_config, resolve_provider_name
 from tokeneff.providers import ProviderUnavailableError
 from tokeneff.router import CallerFn, call_with_fallback
+from tokeneff.retention import policy, prune_metrics, reclaim_space
 
 _LINE_RANGE_RE = re.compile(r"^\s*(?:L)?(\d+)\s*[-:]\s*(?:L)?(\d+)\s*$", re.IGNORECASE)
 
@@ -151,6 +152,10 @@ class Coordinator:
             }
             if "provider" not in cols:
                 conn.execute("ALTER TABLE agents ADD COLUMN provider TEXT NOT NULL DEFAULT '';")
+            # SQLite is authoritative: reconcile the inspection mirror after interrupted
+            # appends/rewrites, including any filesystem writes from a rolled-back transaction.
+            conn.execute("BEGIN IMMEDIATE;")
+            self._startup_cleanup = self._commit(conn, rewrite=True)
         finally:
             conn.close()
 
@@ -158,6 +163,70 @@ class Coordinator:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         return conn
+
+    def _rewrite_log(self, conn: sqlite3.Connection) -> None:
+        """Rebuild the inspection mirror under the SQLite writer lock, atomically."""
+        # A fixed staging path cannot accumulate one orphan per interrupted cleanup.
+        # All mirror writers hold the SQLite writer lock.
+        temp_path = self.log_path.with_suffix(".jsonl.tmp")
+        try:
+            with temp_path.open("w", encoding="utf-8") as f:
+                for row in conn.execute("SELECT ts, agent_id, event, file_path, detail FROM activity_log ORDER BY id"):
+                    record = dict(row)
+                    record["ts"] = _utc_iso(record["ts"])
+                    f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            temp_path.replace(self.log_path)
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+    def _prune_history(self, conn: sqlite3.Connection, now: float) -> Dict[str, int]:
+        settings = policy(self.resolved_cfg.data)
+        cutoff = now - settings["log_retention_days"] * 86400
+        # An unexpired lock protects even an inconsistent/missing registry entry.
+        inactive = """status != 'active' AND agent_id NOT IN (SELECT agent_id FROM file_locks)"""
+        agents = conn.execute(
+            f"DELETE FROM agents WHERE {inactive} AND "
+            "(last_heartbeat + CASE WHEN status = 'expired' THEN ttl_seconds ELSE 0 END <= ? "
+            f"OR agent_id IN (SELECT agent_id FROM agents WHERE {inactive} "
+            "ORDER BY last_heartbeat DESC LIMIT -1 OFFSET ?))",
+            (cutoff, settings["max_history_events"]),
+        ).rowcount
+        unprotected = """agent_id NOT IN (SELECT agent_id FROM agents WHERE status = 'active')
+            AND agent_id NOT IN (SELECT agent_id FROM file_locks)"""
+        events = conn.execute(
+            f"DELETE FROM activity_log WHERE {unprotected} AND "
+            "(agent_id NOT IN (SELECT agent_id FROM agents) AND ts <= ? "
+            f"OR id IN (SELECT id FROM activity_log WHERE {unprotected} "
+            "ORDER BY id DESC LIMIT -1 OFFSET ?))",
+            (cutoff, settings["max_history_events"]),
+        ).rowcount
+        return {"agents_deleted": agents, "events_deleted": events,
+                "metrics_deleted": prune_metrics(conn, settings, now)}
+
+    def _commit(self, conn: sqlite3.Connection, *, rewrite: bool = False) -> Dict[str, int]:
+        now = time.time()
+        self._purge_expired(conn, now)
+        removed = self._prune_history(conn, now)
+        if rewrite or removed["events_deleted"]:
+            self._rewrite_log(conn)
+        conn.execute("COMMIT;")
+        # Reclaimed pages are reused automatically; shrink sizeable historical bloat.
+        reclaim_space(conn)
+        return removed
+
+    def cleanup(self) -> Dict[str, int]:
+        """Apply retention now, repair the JSONL mirror and compact the database."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            removed = self._commit(conn, rewrite=True)
+            reclaim_space(conn, force=True)
+            for key, count in self._startup_cleanup.items():
+                removed[key] += count
+            self._startup_cleanup = dict.fromkeys(removed, 0)
+            return removed
+        finally:
+            conn.close()
 
     def _append_jsonl(self, ts: float, agent_id: str, event: str, file_path: str, detail: str) -> None:
         record = {
@@ -290,9 +359,10 @@ class Coordinator:
                 f"provider={eff_provider} tool={tool} mission={eff_mission}",
                 ts=now,
             )
-            conn.execute("COMMIT;")
+            self._commit(conn)
         except Exception:
-            conn.execute("ROLLBACK;")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
             raise
         finally:
             conn.close()
@@ -477,7 +547,7 @@ class Coordinator:
                     f"Blocked by: {conflict_summary}",
                     ts=now,
                 )
-                conn.execute("COMMIT;")
+                self._commit(conn)
                 return LockDecision(
                     allowed=False,
                     file_path=norm_path,
@@ -506,7 +576,7 @@ class Coordinator:
             if compat_reasons:
                 detail += " | concurrent_ok: " + "; ".join(compat_reasons)
             self._log_event(conn, agent_id, "LOCK_ACQUIRE", norm_path, detail, ts=now)
-            conn.execute("COMMIT;")
+            self._commit(conn)
             return LockDecision(
                 allowed=True,
                 file_path=norm_path,
@@ -515,7 +585,8 @@ class Coordinator:
                 reason="; ".join(compat_reasons) if compat_reasons else "Lock acquired.",
             )
         except Exception:
-            conn.execute("ROLLBACK;")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
             raise
         finally:
             conn.close()
@@ -553,7 +624,7 @@ class Coordinator:
                 try:
                     conn.execute("BEGIN IMMEDIATE;")
                     self._log_event(conn, agent_id, "WAIT", decision.file_path, decision.reason)
-                    conn.execute("COMMIT;")
+                    self._commit(conn)
                 finally:
                     conn.close()
                 logged_wait = True
@@ -573,9 +644,10 @@ class Coordinator:
                 (now, agent_id),
             )
             self._log_event(conn, agent_id, "FILE_EDITED", norm_path, detail, ts=now)
-            conn.execute("COMMIT;")
+            self._commit(conn)
         except Exception:
-            conn.execute("ROLLBACK;")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
             raise
         finally:
             conn.close()
@@ -604,10 +676,11 @@ class Coordinator:
                 count = cur.rowcount
                 for r in rows:
                     self._log_event(conn, agent_id, "LOCK_RELEASE", r["file_path"], "Released all", ts=now)
-            conn.execute("COMMIT;")
+            self._commit(conn)
             return count
         except Exception:
-            conn.execute("ROLLBACK;")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
             raise
         finally:
             conn.close()
@@ -632,10 +705,11 @@ class Coordinator:
                 f"released_locks={released}",
                 ts=now,
             )
-            conn.execute("COMMIT;")
+            self._commit(conn)
             return released
         except Exception:
-            conn.execute("ROLLBACK;")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
             raise
         finally:
             conn.close()
@@ -647,7 +721,7 @@ class Coordinator:
         try:
             conn.execute("BEGIN IMMEDIATE;")
             self._purge_expired(conn, now)
-            conn.execute("COMMIT;")
+            self._commit(conn)
 
             agents = [
                 {

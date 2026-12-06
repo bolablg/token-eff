@@ -13,12 +13,13 @@ from typing import List, Optional
 
 from tokeneff import __version__
 from tokeneff.compressor import run_and_summarize, summarize_text
-from tokeneff.config import find_project_root, load_config, resolve_provider_name
+from tokeneff.config import find_project_root, get_global_home, load_config, resolve_provider_name
 from tokeneff.coord import Coordinator
 from tokeneff.hooks import run_hook_stdio
 from tokeneff.mcp_server import serve_stdio
 from tokeneff.metrics import get_stats, reset_stats
 from tokeneff.router import resolve_candidates, resolve_tier
+from tokeneff.retention import cleanup_metrics, policy
 from tokeneff.scaffold import ALL_CLIENTS, init_project, setup_global, sync_docs
 
 
@@ -173,6 +174,10 @@ def build_parser() -> argparse.ArgumentParser:
     c_stat.add_argument("--limit", type=int, default=20)
     c_stat.add_argument("--json", action="store_true", dest="as_json")
     c_stat.add_argument("--cwd", help="Project directory.")
+
+    p_cleanup = sub.add_parser("cleanup", help="Prune retained history and reclaim disk space, preserving active work.")
+    p_cleanup.add_argument("--cwd", help="Project directory.")
+    p_cleanup.add_argument("--global", action="store_true", dest="global_scope", help="Clean global efficiency metrics only.")
 
     # hook
     p_hook = sub.add_parser("hook", help="Handle lifecycle hook JSON on stdin/stdout.")
@@ -341,6 +346,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         if res.fallback_note:
             print(f"[note: {res.fallback_note}]")
         print(res.summary)
+        return 0
+
+    if args.command == "cleanup":
+        if args.global_scope:
+            home = get_global_home()
+            removed = cleanup_metrics(home / "metrics.db", policy(load_config(home).data))
+        else:
+            removed = _coord_for_cwd(args.cwd).cleanup()
+        print(json.dumps(removed, indent=2))
         return 0
 
     if args.command == "coord":

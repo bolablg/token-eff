@@ -223,6 +223,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "coordination": {
         "enabled": True,
         "lock_ttl_seconds": 1800,
+        "log_retention_days": 1,
+        "metrics_retention_days": 30,
+        "max_history_events": 10000,
         "release_on_stop": True,
         "semantic_conflict_check": False,
         "default_lock_mode": "shared_intent",
