@@ -7,7 +7,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from tokeneff.config import CONFIG_DIR_NAME, get_global_home
+from tokeneff.config import CONFIG_DIR_NAME, get_global_home, load_config
+from tokeneff.retention import policy, prune_metrics, reclaim_space
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS efficiency_events (
@@ -26,6 +27,7 @@ CREATE TABLE IF NOT EXISTS efficiency_events (
     est_tokens_saved INTEGER NOT NULL DEFAULT 0,
     attempts_count INTEGER NOT NULL DEFAULT 1
 );
+CREATE INDEX IF NOT EXISTS efficiency_events_ts ON efficiency_events(ts);
 """
 
 
@@ -65,6 +67,7 @@ def _insert_event(
     saved_tokens = max(0, est_tokens(raw_chars) - est_tokens(returned_chars))
     conn = _init_db(db_path)
     try:
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             """
             INSERT INTO efficiency_events (
@@ -89,6 +92,10 @@ def _insert_event(
                 max(1, attempts_count),
             ),
         )
+        settings_root = Path(project_root) if db_path.name == "coordination.db" else get_global_home()
+        prune_metrics(conn, policy(load_config(settings_root).data), ts)
+        conn.execute("COMMIT")
+        reclaim_space(conn)
     finally:
         conn.close()
 
@@ -173,6 +180,11 @@ def _query_efficiency(db_path: Path, since_ts: Optional[float] = None) -> Dict[s
 
     conn = _init_db(db_path)
     try:
+        settings_root = db_path.parent.parent if db_path.name == "coordination.db" else get_global_home()
+        conn.execute("BEGIN IMMEDIATE")
+        prune_metrics(conn, policy(load_config(settings_root).data), time.time())
+        conn.execute("COMMIT")
+        reclaim_space(conn)
         where = "WHERE ts >= ?" if since_ts is not None else ""
         params = (since_ts,) if since_ts is not None else ()
 
