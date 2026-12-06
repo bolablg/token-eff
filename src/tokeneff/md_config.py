@@ -106,7 +106,7 @@ def parse_tokeneff_md(text: str) -> Dict[str, Any]:
                 result[key] = val.lower()
             elif key == "cross_provider_fallback":
                 result[key] = _parse_bool(val)
-            elif key in ("lock_ttl_seconds",):
+            elif key in ("lock_ttl_seconds", "log_retention_days", "metrics_retention_days", "max_history_events"):
                 settings_coord[key] = int(val)
             elif key in ("coordination_enabled", "enabled"):
                 settings_coord["enabled"] = _parse_bool(val)
@@ -197,6 +197,9 @@ def render_tokeneff_md(cfg: Dict[str, Any]) -> str:
         f"- cross_provider_fallback: {'true' if c.get('cross_provider_fallback', False) else 'false'}",
         f"- coordination_enabled: {'true' if coord.get('enabled', True) else 'false'}",
         f"- lock_ttl_seconds: {coord.get('lock_ttl_seconds', 1800)}",
+        f"- log_retention_days: {coord.get('log_retention_days', 1)}",
+        f"- metrics_retention_days: {coord.get('metrics_retention_days', 30)}",
+        f"- max_history_events: {coord.get('max_history_events', 10000)}",
         f"- release_on_stop: {'true' if coord.get('release_on_stop', True) else 'false'}",
         f"- semantic_conflict_check: {'true' if coord.get('semantic_conflict_check', False) else 'false'}",
         f"- default_lock_mode: {coord.get('default_lock_mode', 'shared_intent')}",

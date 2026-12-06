@@ -418,6 +418,47 @@ tokeneff coord complete --agent conv-1
 
 All coordination events are mirrored to `.tokeneff/agent_log.jsonl` for easy inspection (`tail -n 20 .tokeneff/agent_log.jsonl`).
 
+### Automatic history cleanup
+
+Coordination storage is persistent so separate processes can share locks safely.
+It is maintained automatically whenever coordination is used. Completed sessions
+and their history are kept for one day for troubleshooting; abandoned sessions
+become inactive after their heartbeat TTL, then follow the same retention window.
+Live registrations, unexpired locks, and their event history are protected.
+Activity history and inactive registrations are each capped at 10,000 records,
+excluding protected work. The JSONL mirror is compacted along with the database.
+SQLite is the source of truth; the mirror is rebuilt at startup to recover from
+interrupted writes, and its single staging file is reused and removed.
+
+Efficiency metrics expire after 30 days, with at most 10,000 events in each project
+or global database. Metrics are pruned when recorded or viewed. Statistics describe
+retained history, so they are no longer lifetime totals. Coordination statistics
+also exclude removed sessions and events.
+
+Set these values in `## Settings` in `tokeneff.md` (existing configurations use the defaults):
+
+```markdown
+- log_retention_days: 1
+- metrics_retention_days: 30
+- max_history_events: 10000
+```
+
+Use `log_retention_days: 0` to remove completed/expired sessions and their history
+immediately. Active work remains protected even with zero retention.
+Use `metrics_retention_days: 0` to retain no efficiency events.
+`max_history_events: 0` retains no inactive history or efficiency events.
+
+```bash
+tokeneff cleanup           # Apply project retention and compact storage now
+tokeneff cleanup --global  # Apply global metrics retention and compact storage
+```
+
+Cleanup runs during normal use, without a background daemon. Unused projects are
+cleaned on their next use or with the command above. SQLite reuses freed pages;
+automatic compaction returns space when at least 1 MiB and 25% of database pages
+are free. Manual cleanup compacts even smaller databases. Database files and
+SQLite WAL/SHM sidecars are never manually deleted while agents may be using them.
+
 ---
 
 ## Monitoring Efficiency & ROI (`tokeneff stats`)
