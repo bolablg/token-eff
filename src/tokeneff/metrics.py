@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import sqlite3
+import json
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 from tokeneff.config import CONFIG_DIR_NAME, get_global_home, load_config
 from tokeneff.retention import policy, prune_metrics, reclaim_space
+from tokeneff.project_storage import ensure_project_storage
+from tokeneff.performance import summarize_performance
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS efficiency_events (
@@ -45,6 +48,14 @@ def _init_db(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA busy_timeout=5000;")
     conn.executescript(_SCHEMA)
+    # Additive migration keeps historical efficiency rows (without invented timing).
+    if "trace_json" not in {r["name"] for r in conn.execute("PRAGMA table_info(efficiency_events)")}:
+        try:
+            conn.execute("ALTER TABLE efficiency_events ADD COLUMN trace_json TEXT")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                conn.close()
+                raise
     return conn
 
 
@@ -62,6 +73,7 @@ def _insert_event(
     compressed_chars: int,
     returned_chars: int,
     attempts_count: int,
+    trace: Optional[Dict[str, Any]] = None,
 ) -> None:
     saved_chars = max(0, raw_chars - returned_chars)
     saved_tokens = max(0, est_tokens(raw_chars) - est_tokens(returned_chars))
@@ -73,8 +85,8 @@ def _insert_event(
             INSERT INTO efficiency_events (
                 ts, project_root, task, provider, backend, model, used_llm,
                 raw_chars, compressed_chars, returned_chars, saved_chars,
-                est_tokens_saved, attempts_count
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                est_tokens_saved, attempts_count, trace_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 ts,
@@ -89,7 +101,8 @@ def _insert_event(
                 returned_chars,
                 saved_chars,
                 saved_tokens,
-                max(1, attempts_count),
+                max(0, attempts_count),
+                json.dumps(trace) if trace is not None else None,
             ),
         )
         settings_root = Path(project_root) if db_path.name == "coordination.db" else get_global_home()
@@ -113,6 +126,7 @@ def record_summarize_metric(
     returned_chars: int,
     attempts_count: int = 1,
     mirror_global: bool = True,
+    trace: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Persist summarization metrics to project DB and optionally global metrics DB."""
     now = time.time()
@@ -121,6 +135,7 @@ def record_summarize_metric(
     if project_root is not None:
         proj_db = project_root.resolve() / CONFIG_DIR_NAME / "coordination.db"
         try:
+            ensure_project_storage(project_root)
             _insert_event(
                 proj_db,
                 ts=now,
@@ -134,6 +149,7 @@ def record_summarize_metric(
                 compressed_chars=compressed_chars,
                 returned_chars=returned_chars,
                 attempts_count=attempts_count,
+                trace=trace,
             )
         except (OSError, sqlite3.Error):
             pass
@@ -154,6 +170,7 @@ def record_summarize_metric(
                 compressed_chars=compressed_chars,
                 returned_chars=returned_chars,
                 attempts_count=attempts_count,
+                trace=trace,
             )
         except (OSError, sqlite3.Error):
             # Sandboxed environments may disallow writes outside the workspace
@@ -362,6 +379,7 @@ def get_stats(
             "days": days,
             "projects_tracked": projects_count,
             "token_efficiency": eff,
+            "performance": _performance_stats(db_path, days),
         }
 
     if project_root is None:
@@ -371,6 +389,7 @@ def get_stats(
             "days": days,
             "token_efficiency": _query_efficiency(Path("/nonexistent"), since_ts=since_ts),
             "coordination": _query_coordination_metrics(Path("/nonexistent"), since_ts=since_ts),
+            "performance": summarize_performance([]),
         }
 
     db_path = project_root.resolve() / CONFIG_DIR_NAME / "coordination.db"
@@ -380,7 +399,48 @@ def get_stats(
         "days": days,
         "token_efficiency": _query_efficiency(db_path, since_ts=since_ts),
         "coordination": _query_coordination_metrics(db_path, since_ts=since_ts),
+        "performance": _performance_stats(db_path, days),
     }
+
+
+def _read_traces(db_path: Path, days: Optional[int], limit: Optional[int] = None):
+    if not db_path.is_file():
+        return []
+    conn = _init_db(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        settings_root = db_path.parent.parent if db_path.name == "coordination.db" else get_global_home()
+        prune_metrics(conn, policy(load_config(settings_root).data), time.time())
+        conn.execute("COMMIT")
+        where = "WHERE trace_json IS NOT NULL"
+        params = []
+        if days is not None and days > 0:
+            where += " AND ts >= ?"
+            params.append(time.time() - days * 86400)
+        suffix = " LIMIT ?" if limit is not None else ""
+        if limit is not None:
+            params.append(limit)
+        rows = conn.execute(
+            f"SELECT ts, task, project_root, trace_json FROM efficiency_events {where} ORDER BY id DESC{suffix}", params,
+        ).fetchall()
+        return [dict(json.loads(r["trace_json"]), ts=r["ts"], task=r["task"], project_root=r["project_root"]) for r in rows]
+    finally:
+        conn.close()
+
+
+def _performance_stats(db_path: Path, days: Optional[int]):
+    return summarize_performance(_read_traces(db_path, days))
+
+
+def get_traces(project_root: Optional[Path] = None, *, global_scope: bool = False,
+               days: Optional[int] = None, limit: int = 20) -> Dict[str, Any]:
+    """Return bounded recent traces. Existing retention and stats reset apply."""
+    if not 1 <= limit <= 1000:
+        raise ValueError("limit must be between 1 and 1000")
+    db_path = get_global_home() / "metrics.db" if global_scope else (
+        project_root.resolve() / CONFIG_DIR_NAME / "coordination.db" if project_root else Path("/nonexistent")
+    )
+    return {"scope": "global" if global_scope else "project", "traces": _read_traces(db_path, days, limit)}
 
 
 def reset_stats(project_root: Optional[Path] = None, *, global_scope: bool = False) -> int:

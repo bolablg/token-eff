@@ -48,7 +48,7 @@ class MetricsTests(unittest.TestCase):
         summarize_text(cfg, "ok 2 tests passed")
 
         # 2) Large input -> offloaded to small model
-        big_log = "\n".join(f"info line {i}" for i in range(150)) + "\nERROR: failed at x.py:9"
+        big_log = "\n".join(f"info line {i}" for i in range(300)) + "\nERROR: failed at x.py:9"
         summarize_text(
             cfg,
             big_log,

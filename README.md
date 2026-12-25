@@ -7,6 +7,8 @@
 1. **Stop burning expensive reasoning tokens on basic work**: Route raw log reading, test output triage, and file summaries through your configured `small` model tier (via local CLI subscriptions first, or API keys if configured) so your high-tier reasoning model only receives concise, high-signal facts.
 2. **Coordinate multiple separate conversations on the same project**: When two or more independent chats edit the same repository simultaneously, `tokeneff` maintains an automatic project-level agent log and intent-aware file locks so non-conflicting work can proceed while conflicting edits wait.
 
+**New in 0.1.3:** automatic performance traces, a 2,400-character local fast path, unavailable-backend skipping with a short MCP cooldown, and automatic Git setup and runtime-folder exclusion. See the [changelog](CHANGELOG.md) for details and compatibility notes.
+
 ---
 
 ## Table of Contents
@@ -99,6 +101,23 @@ tokeneff --version
 tokeneff doctor
 ```
 
+### Upgrade an existing installation
+
+Use the same environment or package manager that installed the executable used by your coding host:
+
+```bash
+python -m pip install --upgrade tokeneff
+# For a pipx installation, use this instead:
+pipx upgrade tokeneff
+
+tokeneff --version  # 0.1.3 or later
+tokeneff traces --limit 5
+```
+
+Reconnect the TokenEff MCP server or reopen your coding client once after upgrading. Restarting your computer also starts fresh MCP processes when you reopen the client. Existing server processes retain the old Python modules until restarted. New summarization activity records traces automatically; no separate tracing command or per-project reinitialization is required when integrations already use the upgraded executable. If a project uses a separate virtual environment or executable, upgrade that installation too. Re-run setup only when you need to refresh integration files, then review/trust any changed hooks in the host.
+
+Upgrades preserve existing configuration. The new 2,400-character threshold is a built-in default; an existing explicit `min_chars_for_llm: 800` still applies. To adopt the new cutoff, set `min_chars_for_llm: 2400` under `## Settings` in the active project or global `tokeneff.md`. Add `backend_cooldown_seconds: 30` to make the default cooldown explicit. Project configuration continues to take precedence over global configuration.
+
 ### 2. Optional: Set up computer-level defaults & global tool integrations
 
 Create `~/.tokeneff/tokeneff.md` and install global rules, MCP entries, and hooks across **all supported tools** (`antigravity`, `claude`, `codex`, `gemini`, `cursor`):
@@ -180,7 +199,8 @@ When you run `tokeneff setup-global` or `tokeneff init`, `tokeneff` writes this 
 - semantic_conflict_check: false
 - default_lock_mode: shared_intent
 - prefer_rtk: true
-- min_chars_for_llm: 800
+- min_chars_for_llm: 2400
+- backend_cooldown_seconds: 30
 - max_input_chars_to_small_model: 32000
 - timeout_seconds: 45
 
@@ -251,7 +271,8 @@ When you run `tokeneff setup-global` or `tokeneff init`, `tokeneff` writes this 
   - Because `cross_provider_fallback` is `false` by default, fallback stays inside the provider you are currently using.
 - **Ordered Model Fallback Lists**: In `- small: model_1, model_2, model_3`, `tokeneff` tries `model_1` first and automatically falls back to `model_2`, `model_3`, etc. if unavailable or rate-limited.
 - **CLI Subscription First (`backend_priority: cli, api`)**: `tokeneff` exhausts your `small` models on the local CLI (`gemini`, `codex`, `claude`, `ollama`) using your existing subscription before trying API keys. Spawned child CLIs automatically receive `TOKENEFF_CHILD=1` so they never re-trigger coordination locks recursively.
-- **Zero-LLM Threshold (`min_chars_for_llm: 800`)**: Outputs smaller than 800 compressed chars are returned immediately with zero LLM calls.
+- **Zero-LLM Threshold (`min_chars_for_llm: 2400`)**: Outputs up to 2,400 compressed characters are returned immediately with zero LLM calls. Explicit project/global thresholds still take precedence. Use `--force-llm` (or MCP `force_llm: true`) when a small input needs model interpretation.
+- **Unavailable backends**: A missing executable/key, invalid shared authentication (HTTP 401), connection failure, or known CLI runtime permission error skips the remaining models on that backend. Persistent MCP processes remember the failure for `backend_cooldown_seconds` (30 seconds by default); set it to `0` to disable cross-call cooldown. Config, credential, or PATH changes invalidate cached failures. Model-specific errors, HTTP 403/404/429, and timeouts continue through the model chain. Skipped candidates are listed separately in traces and are not counted as attempts. The cooldown is process-local; separate CLI invocations do not share it.
 
 ---
 
@@ -342,7 +363,7 @@ tokeneff route read_logs --provider claude
 ### Initialize a project
 
 ```bash
-# Full setup in current directory (creates tokeneff.md, prepends AGENTS.md/CLAUDE.md safely, .tokeneff/.gitignore, and tool adapters):
+# Full setup in current directory (creates tokeneff.md, prepends AGENTS.md/CLAUDE.md safely, updates .gitignore, and installs tool adapters):
 tokeneff init
 
 # Initialize in a specific folder with only Gemini & Claude enabled:
@@ -351,6 +372,8 @@ tokeneff init /path/to/my-project --providers gemini,claude
 # Initialize a project that inherits ~/.tokeneff/tokeneff.md instead of creating a project override:
 tokeneff init /path/to/my-project --use-global
 ```
+
+Project initialization and automatic runtime storage creation add `/.tokeneff/` to the project's `.gitignore`, preserving existing rules. If the project is outside a Git repository, tokeneff runs `git init`; projects inside an existing repository (including worktrees) reuse it. Repeated runs keep the ignore rule in place without duplicating it. Global setup does not initialize Git. If Git initialization fails or Git is unavailable, tokeneff warns and continues with the ignore rule in place. Files already tracked by Git remain tracked.
 
 If you edit `tokeneff.md` later (for example, adding a new `### deepseek` provider), refresh `AGENTS.md`, `CLAUDE.md`, and plugin docs with:
 
@@ -487,6 +510,27 @@ tokeneff stats --reset
 tokeneff stats --global --reset
 ```
 
+### Trace performance and diagnose slow offloads
+
+New summarization runs automatically include a performance trace in the existing metrics row. Inspect recent runs with:
+
+```bash
+tokeneff traces --limit 10
+tokeneff traces --days 7 --json
+tokeneff traces --global --limit 20 --json
+tokeneff stats --days 7 --json
+```
+
+The MCP equivalents are `tokeneff_traces` and `tokeneff_stats`; summarization responses include a `trace_id` to match a result to its stored trace. Trace inspection does not invoke a model.
+
+Each trace records total elapsed time, command execution time and exit code (for `run`), deterministic compression time, model-chain time, configuration scope, threshold settings, character counts, and ordered provider/backend/model attempts. Each attempt includes latency, success or a content-free error category, and provider-reported input/output tokens when available. CLI token counts usually remain `null`; missing usage is never presented as a measured zero. Total elapsed time excludes metrics persistence, configuration loading, and host transport overhead.
+
+`stats` adds average, p50, and p95 elapsed times (nearest-rank percentiles), time spent on failed attempts, fallback-exhaustion counts, summaries that fail to reduce context size, usage coverage, and per-candidate failures/latency. `fallback_note_chars` measures extra diagnostic output beyond the summary, which the legacy savings estimate omits. These are descriptive measurements, not a quality score. Inspect traces to distinguish time spent running commands from model latency, then review slow/failing candidates or input thresholds based on repeated observations.
+
+Traces contain no prompt, raw output, summary text, command string, or provider error body. They do include project paths, task and model names. They share the configured metrics retention, event cap, cleanup, project/global mirroring, and `stats --reset` behavior. Existing databases migrate automatically; historical rows keep their efficiency counts without invented timing. Python callers can use `record_metrics=False` to avoid persistence; timing remains available in `SummarizeResult.performance`.
+
+Coverage is limited to TokenEff summarization (`run`, `summarize`, and the MCP summarizer). TokenEff cannot observe the host's central-model tokens, answer quality, or downstream rework, and this does not yet trace coordination hooks or semantic lock checks. Context reduction estimates are **not net token, cost, or end-to-end time savings**: offloaded model calls still consume time and tokens. To evaluate the central model, compare the same task with and without offloading and record completion time, correctness, and required follow-up work alongside these traces.
+
 ### What the metrics mean
 
 | Metric | How It Is Measured | Why It Matters |
@@ -494,7 +538,7 @@ tokeneff stats --global --reset
 | **`raw_chars` -> `returned_chars` (`reduction_pct`)** | Exact character count before compression/summarization vs. what is returned to the primary model. | Proves how much noise (passing tests, stack repetition, ANSI codes) never entered your expensive context window. |
 | **`est_tokens_saved`** | `max(0, round(raw_chars / 4) - round(returned_chars / 4))` | Concrete estimate of reasoning-model input tokens saved (~4 chars/token heuristic). |
 | **`offloaded_to_small_model`** | Number of large runs handled by your `small` tier (`gemini-3.5-flash-lite`, `gpt-6-luna`, `claude-haiku-5-5`, etc.). | Shows work successfully shifted from expensive models to fast/cheap models. |
-| **`zero_llm_runs`** | Runs below `min_chars_for_llm` (or deterministic fallback) answered without invoking any LLM. | Shows noisy output handled at zero token cost. |
+| **`zero_llm_runs`** | Legacy count of runs without a successful LLM response, including exhausted fallback chains. | Use performance `below_threshold_runs` to identify true no-call skips and `deterministic_fallback_runs` to identify exhausted chains. |
 | **`fallback_retries`** | Extra attempts needed when a primary model was unavailable/rate-limited. | Helps you spot unreliable models in your ordered fallback list. |
 | **`conflicts_prevented`** | `CONFLICT_DETECTED` events where a hook or lock stopped two separate conversations from colliding on the same file. | Directly measures prevented merge conflicts and overwritten edits. |
 | **`sessions_by_provider`** | Active/historical conversations grouped by `provider/tool`. | Shows adoption across Antigravity, Claude Code, Codex, etc. |
@@ -533,7 +577,8 @@ When `tokeneff mcp` is connected, agents have access to 7 tools:
 - `tokeneff_coord_acquire`: Request an intent-aware file lock (`shared_intent` or `exclusive`, optional `region`).
 - `tokeneff_coord_release`: Release one/all locks or mark the agent completed.
 - `tokeneff_coord_status`: View active agents, active locks, and recent log entries.
-- `tokeneff_stats`: Retrieve project or global token-efficiency and coordination metrics.
+- `tokeneff_stats`: Retrieve project or global token-efficiency, coordination, and performance diagnostics (latency percentiles, failed attempts, skips, and usage coverage).
+- `tokeneff_traces`: Inspect recent project or global performance traces, with optional `days` and `limit` filters. Summarization responses include a `trace_id` for correlation. `tokeneff_summarize` accepts `force_llm: true` to bypass the local small-input path.
 
 ---
 
@@ -545,6 +590,10 @@ When `tokeneff mcp` is connected, agents have access to 7 tools:
   Wait for `lock_ttl_seconds` (auto-expires), or run `tokeneff coord complete --agent <stuck-agent-id>`.
 - **Project config isn't taking effect**:
   Run `tokeneff doctor` in the project directory to see which `tokeneff.md` (`project` vs `global`) was resolved.
+- **`traces` is missing or MCP still advertises the old tools**:
+  Check `tokeneff --version` and the executable configured in your host. Upgrade that installation to 0.1.3 or later, then reconnect MCP or reopen the client. No traces appear until a new summarization run; historical efficiency rows have no timing data.
+- **A backend is skipped after you fix its login or installation**:
+  Persistent MCP processes retry after the 30-second cooldown expires. Changes to configured credentials, backend settings, or PATH invalidate the cache immediately. Reconnect MCP to clear process-local state sooner, or set `backend_cooldown_seconds: 0` to disable cooldown across calls.
 
 ## CI and PyPI releases
 
@@ -554,4 +603,4 @@ Store a repository-scoped personal access token as the Actions secret `PROMOTE_T
 
 For the first release, register a pending Trusted Publisher for project `tokeneff` on PyPI. For an existing project, use its Publishing settings. Enter owner `bolablg`, repository `token-eff`, workflow filename `publish-pypi.yml`, and environment `pypi`. The GitHub Actions publish job uses that environment and obtains a short-lived credential through OIDC. Leave `PYPI_API_TOKEN` unset.
 
-Bump the version in `pyproject.toml` for each new release. A push to `main` publishes the distributions automatically. You can also dispatch publishing from `main` or push a tag such as `v0.1.0` for a commit already on `main`. The tag must match the package version. Repeat runs skip files already present on PyPI.
+Bump the version in both `pyproject.toml` and `src/tokeneff/__init__.py` for each new release, and update this README and [CHANGELOG.md](CHANGELOG.md). A push to `main` publishes the distributions automatically. Confirm the publish workflow succeeds and the new version is available on PyPI before announcing deployment. You can also dispatch publishing from `main` or push a tag such as `v0.1.3` for a commit already on `main`. The tag must match the package version. Repeat runs skip files already present on PyPI.

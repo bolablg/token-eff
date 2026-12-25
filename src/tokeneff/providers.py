@@ -15,9 +15,10 @@ from typing import Any, Dict, List, Optional
 class ProviderUnavailableError(RuntimeError):
     """Raised when a model/backend/provider is unavailable, rate-limited, or missing."""
 
-    def __init__(self, message: str, status_code: Optional[int] = None) -> None:
+    def __init__(self, message: str, status_code: Optional[int] = None, *, backend_unavailable: bool = False) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.backend_unavailable = backend_unavailable
 
 
 @dataclass
@@ -55,9 +56,10 @@ def _post_json(
         raise ProviderUnavailableError(
             f"HTTP {exc.code} from {url}: {err_body or exc.reason}",
             status_code=exc.code,
+            backend_unavailable=exc.code == 401,
         ) from exc
     except urllib.error.URLError as exc:
-        raise ProviderUnavailableError(f"Network error calling {url}: {exc.reason}") from exc
+        raise ProviderUnavailableError(f"Network error calling {url}: {exc.reason}", backend_unavailable=True) from exc
     except TimeoutError as exc:
         raise ProviderUnavailableError(f"Timeout calling {url}") from exc
     except json.JSONDecodeError as exc:
@@ -71,7 +73,7 @@ def resolve_api_key(api_key_env: str, kind: str) -> str:
         return ""
     value = os.environ.get(env_name, "").strip()
     if not value and kind != "ollama":
-        raise ProviderUnavailableError(f"Missing API key in environment variable {env_name}")
+        raise ProviderUnavailableError(f"Missing API key in environment variable {env_name}", backend_unavailable=True)
     return value
 
 
@@ -86,11 +88,11 @@ def call_cli_provider(
     """Execute a local subscription CLI command (claude, codex, gemini, ollama, ...)."""
     cmd_name = str(cli_cfg.get("command") or "").strip()
     if not cmd_name:
-        raise ProviderUnavailableError("CLI command is not configured for this provider")
+        raise ProviderUnavailableError("CLI command is not configured for this provider", backend_unavailable=True)
 
     resolved_bin = shutil.which(cmd_name)
     if not resolved_bin:
-        raise ProviderUnavailableError(f"CLI binary '{cmd_name}' not found on PATH")
+        raise ProviderUnavailableError(f"CLI binary '{cmd_name}' not found on PATH", backend_unavailable=True)
 
     full_prompt = f"{system_prompt}\n\n{prompt}".strip() if system_prompt else prompt
     raw_args: List[str] = [str(a) for a in (cli_cfg.get("args") or [])]
@@ -133,12 +135,15 @@ def call_cli_provider(
             f"CLI '{cmd_name}' timed out after {timeout}s for model {model}"
         ) from exc
     except OSError as exc:
-        raise ProviderUnavailableError(f"Failed executing CLI '{cmd_name}': {exc}") from exc
+        raise ProviderUnavailableError(f"Failed executing CLI '{cmd_name}': {exc}", backend_unavailable=True) from exc
 
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()[:400]
         raise ProviderUnavailableError(
-            f"CLI '{cmd_name}' exited with code {proc.returncode} for model {model}: {err}"
+            f"CLI '{cmd_name}' exited with code {proc.returncode} for model {model}: {err}",
+            backend_unavailable=any(marker in err.lower() for marker in (
+                "operation not permitted (os error 1)", "permission denied (os error 13)",
+            )),
         )
 
     text = (proc.stdout or "").strip()
@@ -164,7 +169,7 @@ def call_api_provider(
     kind_norm = kind.strip().lower()
     base = api_base.rstrip("/")
     if not base:
-        raise ProviderUnavailableError(f"Missing api_base for {kind_norm} API backend")
+        raise ProviderUnavailableError(f"Missing api_base for {kind_norm} API backend", backend_unavailable=True)
     api_key = resolve_api_key(api_key_env, kind_norm)
 
     if kind_norm == "gemini":
