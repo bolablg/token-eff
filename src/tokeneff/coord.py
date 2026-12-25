@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from tokeneff.config import CONFIG_DIR_NAME, ResolvedConfig, load_config, resolve_provider_name
 from tokeneff.providers import ProviderUnavailableError
+from tokeneff.project_storage import ensure_project_storage
 from tokeneff.router import CallerFn, call_with_fallback
 from tokeneff.retention import policy, prune_metrics, reclaim_space
 
@@ -106,7 +107,7 @@ class Coordinator:
         return mode if mode in ("exclusive", "shared_intent") else "shared_intent"
 
     def _init_storage(self) -> None:
-        self.tokeneff_dir.mkdir(parents=True, exist_ok=True)
+        ensure_project_storage(self.project_root)
         conn = self._connect()
         try:
             conn.execute("PRAGMA journal_mode=WAL;")

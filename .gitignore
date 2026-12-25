@@ -10,8 +10,7 @@ dist/
 venv/
 
 # tokeneff runtime state
-.tokeneff/coordination.db*
-.tokeneff/agent_log.jsonl
+/.tokeneff/
 
 # OS / Editors
 .DS_Store

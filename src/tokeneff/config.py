@@ -232,9 +232,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "compression": {
         "prefer_rtk": True,
-        "min_chars_for_llm": 800,
+        "min_chars_for_llm": 2400,
         "max_input_chars_to_small_model": 32000,
         "timeout_seconds": 45,
+        "backend_cooldown_seconds": 30,
     },
 }
 

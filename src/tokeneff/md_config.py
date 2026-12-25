@@ -116,7 +116,7 @@ def parse_tokeneff_md(text: str) -> Dict[str, Any]:
                 settings_coord[key] = val.lower()
             elif key == "prefer_rtk":
                 settings_comp[key] = _parse_bool(val)
-            elif key in ("min_chars_for_llm", "max_input_chars_to_small_model", "timeout_seconds"):
+            elif key in ("min_chars_for_llm", "max_input_chars_to_small_model", "timeout_seconds", "backend_cooldown_seconds"):
                 settings_comp[key] = int(val)
 
         elif section == "task_routing":
@@ -204,9 +204,10 @@ def render_tokeneff_md(cfg: Dict[str, Any]) -> str:
         f"- semantic_conflict_check: {'true' if coord.get('semantic_conflict_check', False) else 'false'}",
         f"- default_lock_mode: {coord.get('default_lock_mode', 'shared_intent')}",
         f"- prefer_rtk: {'true' if comp.get('prefer_rtk', True) else 'false'}",
-        f"- min_chars_for_llm: {comp.get('min_chars_for_llm', 800)}",
+        f"- min_chars_for_llm: {comp.get('min_chars_for_llm', 2400)}",
         f"- max_input_chars_to_small_model: {comp.get('max_input_chars_to_small_model', 32000)}",
         f"- timeout_seconds: {comp.get('timeout_seconds', 45)}",
+        f"- backend_cooldown_seconds: {comp.get('backend_cooldown_seconds', 30)}",
         "",
         "## Task Routing",
     ]

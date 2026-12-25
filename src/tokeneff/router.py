@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from time import monotonic, perf_counter
+import hashlib
+import json
+import os
 from typing import Any, Callable, Dict, List, Optional
 
 from tokeneff.config import ResolvedConfig, normalize_tier, resolve_provider_name
 from tokeneff.providers import ProviderResponse, ProviderUnavailableError, call_provider
+from tokeneff.performance import error_category, token_usage
 
 
 @dataclass
@@ -32,6 +37,10 @@ class AttemptRecord:
     model: str
     success: bool
     error: str = ""
+    elapsed_ms: float = 0.0
+    error_category: str = ""
+    input_tokens: Optional[int] = None
+    output_tokens: Optional[int] = None
 
 
 @dataclass
@@ -46,9 +55,25 @@ class RouteResult:
     scope: str
     usage: Dict[str, Any] = field(default_factory=dict)
     attempts: List[AttemptRecord] = field(default_factory=list)
+    skipped_candidates: List[Dict[str, str]] = field(default_factory=list)
 
 
 CallerFn = Callable[..., ProviderResponse]
+
+# Process-local only: persistent MCP servers avoid repeatedly probing a known
+# unavailable backend. No credentials, errors, or cache state are written to disk.
+_BACKEND_FAILURES: Dict[str, tuple] = {}
+
+
+def _backend_key(candidate: ModelCandidate) -> str:
+    state = {
+        "provider": candidate.provider, "backend": candidate.backend, "kind": candidate.kind,
+        "cli": candidate.cli_cfg, "api_base": candidate.api_base,
+        "api_key_env": candidate.api_key_env,
+        "api_key": os.environ.get(candidate.api_key_env, ""),
+        "path": os.environ.get("PATH", ""),
+    }
+    return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
 
 
 def resolve_tier(config: Dict[str, Any], task_or_tier: str) -> str:
@@ -184,8 +209,26 @@ def call_with_fallback(
     eff_timeout = timeout or int((cfg.get("compression") or {}).get("timeout_seconds", 45))
     invoke = caller or call_provider
     attempts: List[AttemptRecord] = []
+    skipped: List[Dict[str, str]] = []
+    unavailable: Dict[str, str] = {}
+    cooldown = max(0, int((cfg.get("compression") or {}).get("backend_cooldown_seconds", 30)))
+    # Injected callers have no real backend to cache and remain isolated in tests.
+    use_cache = caller is None and cooldown > 0
+    now = monotonic()
+    for key, (expires, _) in list(_BACKEND_FAILURES.items()):
+        if expires <= now:
+            _BACKEND_FAILURES.pop(key, None)
 
     for cand in candidates:
+        key = _backend_key(cand)
+        reason = unavailable.get(key)
+        if reason is None and use_cache and key in _BACKEND_FAILURES:
+            reason = _BACKEND_FAILURES[key][1]
+        if reason is not None:
+            skipped.append({"provider": cand.provider, "backend": cand.backend,
+                            "model": cand.model, "reason": reason})
+            continue
+        started = perf_counter()
         try:
             resp = invoke(
                 backend=cand.backend,
@@ -206,6 +249,8 @@ def call_with_fallback(
                     backend=cand.backend,
                     model=cand.model,
                     success=True,
+                    elapsed_ms=round((perf_counter() - started) * 1000, 3),
+                    **token_usage(resp.usage),
                 )
             )
             return RouteResult(
@@ -217,6 +262,7 @@ def call_with_fallback(
                 scope=resolved_cfg.source_scope,
                 usage=resp.usage,
                 attempts=attempts,
+                skipped_candidates=skipped,
             )
         except ProviderUnavailableError as exc:
             attempts.append(
@@ -226,8 +272,21 @@ def call_with_fallback(
                     model=cand.model,
                     success=False,
                     error=str(exc),
+                    elapsed_ms=round((perf_counter() - started) * 1000, 3),
+                    error_category=error_category(exc),
                 )
             )
+            if exc.backend_unavailable:
+                unavailable[key] = error_category(exc)
+                if use_cache:
+                    if len(_BACKEND_FAILURES) >= 128:
+                        _BACKEND_FAILURES.pop(next(iter(_BACKEND_FAILURES)))
+                    _BACKEND_FAILURES[key] = (monotonic() + cooldown, error_category(exc))
 
     summary = "; ".join(f"{a.provider}/{a.backend}/{a.model}: {a.error}" for a in attempts)
-    raise ProviderUnavailableError(f"All fallback candidates failed for '{target_provider}': {summary}")
+    if skipped:
+        summary += f"; skipped {len(skipped)} candidates on unavailable backends"
+    error = ProviderUnavailableError(f"All fallback candidates failed for '{target_provider}': {summary}")
+    error.attempts = attempts
+    error.skipped_candidates = skipped
+    raise error

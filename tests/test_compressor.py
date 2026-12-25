@@ -43,7 +43,7 @@ class CompressorTests(unittest.TestCase):
         self.assertEqual(res.summary, "short ok log")
 
     def test_uses_small_model_when_large(self) -> None:
-        long_log = "\n".join(f"line {i}: info ok" for i in range(120)) + "\nAssertionError: x != y\n"
+        long_log = "\n".join(f"line {i}: info ok" for i in range(300)) + "\nAssertionError: x != y\n"
 
         def fake_caller(**kwargs):
             self.assertEqual(kwargs["model"], "gemini-3.5-flash-lite")
@@ -55,7 +55,7 @@ class CompressorTests(unittest.TestCase):
         self.assertIn("AssertionError", res.summary)
 
     def test_offline_fallback_returns_excerpt(self) -> None:
-        long_log = "\n".join(f"line {i}: info" for i in range(150)) + "\nFATAL: db down\n"
+        long_log = "\n".join(f"line {i}: info" for i in range(300)) + "\nFATAL: db down\n"
 
         def fail_caller(**kwargs):
             raise ProviderUnavailableError("no api key")

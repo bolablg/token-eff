@@ -11,10 +11,23 @@ from tokeneff import __version__
 from tokeneff.compressor import run_and_summarize, summarize_text
 from tokeneff.config import ResolvedConfig, find_project_root, load_config, resolve_provider_name
 from tokeneff.coord import Coordinator
-from tokeneff.metrics import get_stats
+from tokeneff.metrics import get_stats, get_traces
 from tokeneff.router import CallerFn, resolve_candidates, resolve_tier
 
 TOOLS_SPEC: List[Dict[str, Any]] = [
+    {
+        "name": "tokeneff_traces",
+        "description": "Inspect recent performance traces: timings, fallback errors, and reported usage; no prompt/output content.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cwd": {"type": "string"},
+                "global_scope": {"type": "boolean"},
+                "days": {"type": "integer"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+            },
+        },
+    },
     {
         "name": "tokeneff_route_resolve",
         "description": (
@@ -48,6 +61,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 "text": {"type": "string", "description": "Raw text to compress and summarize."},
                 "task": {"type": "string", "description": "Routing task name (default: read_logs or read_tests)."},
                 "focus": {"type": "string", "description": "What specific signal/error to extract."},
+                "force_llm": {"type": "boolean", "description": "Override the small-input local fast path."},
                 "provider": {"type": "string", "description": "Provider entry point (gemini, anthropic, openai, ...)."},
                 "client": {"type": "string", "description": "Client name to map to a provider."},
                 "cwd": {"type": "string", "description": "Working directory for command/file resolution."},
@@ -197,6 +211,7 @@ def dispatch_tool_call(
                 cwd=cwd,
                 task=task,
                 focus=focus,
+                force_llm=bool(args.get("force_llm", False)),
                 provider_override=provider_arg,
                 client_override=client_arg,
                 caller=caller,
@@ -211,6 +226,7 @@ def dispatch_tool_call(
                 "raw_chars": res.raw_chars,
                 "returned_chars": res.returned_chars,
                 "fallback_note": res.fallback_note,
+                "trace_id": res.performance.get("trace_id"),
                 "summary": res.summary,
             }
         if args.get("file_path"):
@@ -224,6 +240,7 @@ def dispatch_tool_call(
                 content,
                 task=task,
                 focus=focus,
+                force_llm=bool(args.get("force_llm", False)),
                 provider_override=provider_arg,
                 client_override=client_arg,
                 project_root=project_root,
@@ -239,6 +256,7 @@ def dispatch_tool_call(
                 "raw_chars": res.raw_chars,
                 "returned_chars": res.returned_chars,
                 "fallback_note": res.fallback_note,
+                "trace_id": res.performance.get("trace_id"),
                 "summary": res.summary,
             }
         raw_text = str(args.get("text") or "")
@@ -248,6 +266,7 @@ def dispatch_tool_call(
             raw_text,
             task=task,
             focus=focus,
+            force_llm=bool(args.get("force_llm", False)),
             provider_override=provider_arg,
             client_override=client_arg,
             project_root=project_root,
@@ -262,8 +281,13 @@ def dispatch_tool_call(
             "raw_chars": res.raw_chars,
             "returned_chars": res.returned_chars,
             "fallback_note": res.fallback_note,
+            "trace_id": res.performance.get("trace_id"),
             "summary": res.summary,
         }
+
+    if name == "tokeneff_traces":
+        return get_traces(project_root, global_scope=bool(args.get("global_scope", False)),
+                          days=args.get("days"), limit=int(args.get("limit", 20)))
 
     if name == "tokeneff_stats":
         return get_stats(
