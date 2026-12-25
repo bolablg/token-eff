@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from tokeneff.config import (
-    CONFIG_DIR_NAME,
     CONFIG_MD_NAME,
     _find_global_config_file,
     _read_config_file,
@@ -23,6 +22,7 @@ from tokeneff.config import (
     load_config,
 )
 from tokeneff.md_config import render_tokeneff_md
+from tokeneff.project_storage import ensure_project_storage
 
 ALL_CLIENTS = ("antigravity", "claude", "codex", "cursor", "gemini")
 
@@ -601,15 +601,8 @@ def init_project(
     selected_clients = [c.strip().lower() for c in (clients or list(ALL_CLIENTS))]
     results: List[str] = []
 
-    te_dir = root / CONFIG_DIR_NAME
-    te_dir.mkdir(parents=True, exist_ok=True)
-    results.append(
-        _write_text_if_needed(
-            te_dir / ".gitignore",
-            "coordination.db\ncoordination.db-wal\ncoordination.db-shm\nagent_log.jsonl\n",
-            force=force,
-        )
-    )
+    ensure_project_storage(root)
+    results.append(f"Prepared runtime storage and Git ignore rule: {root / '.gitignore'}")
 
     global_cfg_file = _find_global_config_file()
     if providers:

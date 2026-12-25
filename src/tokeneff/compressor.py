@@ -5,11 +5,13 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+from time import perf_counter
+from uuid import uuid4
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-from tokeneff.config import ResolvedConfig
+from tokeneff.config import ResolvedConfig, resolve_provider_name
 from tokeneff.metrics import record_summarize_metric
 from tokeneff.providers import ProviderUnavailableError
 from tokeneff.router import CallerFn, call_with_fallback
@@ -36,6 +38,7 @@ class SummarizeResult:
     returned_chars: int = 0
     fallback_note: str = ""
     attempts: List[str] = field(default_factory=list)
+    performance: Dict[str, Any] = field(default_factory=dict)
 
 
 def strip_ansi(text: str) -> str:
@@ -120,16 +123,63 @@ def summarize_text(
     project_root: Optional[Path] = None,
     record_metrics: bool = True,
     caller: Optional[CallerFn] = None,
+    command_ms: float = 0.0,
+    command_exit_code: Optional[int] = None,
 ) -> SummarizeResult:
     """Compress raw_text and summarize it via the configured small-model chain."""
+    started = perf_counter()
     comp_cfg = resolved_cfg.data.get("compression") or {}
-    min_chars = int(comp_cfg.get("min_chars_for_llm", 800))
+    min_chars = int(comp_cfg.get("min_chars_for_llm", 2400))
     max_input_chars = int(comp_cfg.get("max_input_chars_to_small_model", 32000))
     eff_root = project_root or resolved_cfg.project_root
 
     raw_chars = len(raw_text)
     compressed = deterministic_compress(raw_text, max_chars=max_input_chars)
     compressed_chars = len(compressed)
+    compression_ms = (perf_counter() - started) * 1000
+    model_ms = 0.0
+    prompt_chars = 0
+
+    def finish(out: SummarizeResult, outcome: str, attempts=None, skipped=None) -> SummarizeResult:
+        records = attempts or []
+        out.performance = {
+            "version": 1,
+            "trace_id": uuid4().hex,
+            "scope": resolved_cfg.source_scope,
+            "requested_provider": resolve_provider_name(resolved_cfg.data, provider=provider_override, client=client_override),
+            "outcome": outcome,
+            "tier": out.tier,
+            "min_chars_for_llm": min_chars,
+            "max_input_chars": max_input_chars,
+            "force_llm": force_llm,
+            "skipped_candidates": skipped or [],
+            "elapsed_ms": round(command_ms + (perf_counter() - started) * 1000, 3),
+            "command_ms": round(command_ms, 3),
+            "command_exit_code": command_exit_code,
+            "compression_ms": round(compression_ms, 3),
+            "model_ms": round(model_ms, 3),
+            "raw_chars": raw_chars,
+            "compressed_chars": compressed_chars,
+            "returned_chars": out.returned_chars,
+            "fallback_note_chars": len(out.fallback_note),
+            "prompt_chars_per_attempt": prompt_chars,
+            "attempts": [
+                {key: getattr(a, key) for key in (
+                    "provider", "backend", "model", "success", "elapsed_ms",
+                    "error_category", "input_tokens", "output_tokens",
+                )} for a in records
+            ],
+        }
+        if record_metrics:
+            record_summarize_metric(
+                project_root=eff_root, task=task, provider=out.provider,
+                backend=out.backend or "local",
+                model=out.model or ("below-threshold" if outcome == "below_threshold" else "deterministic-fallback"),
+                used_llm=out.used_llm, raw_chars=raw_chars,
+                compressed_chars=compressed_chars, returned_chars=out.returned_chars,
+                attempts_count=len(records), trace=out.performance,
+            )
+        return out
 
     if not force_llm and compressed_chars <= min_chars:
         out = SummarizeResult(
@@ -140,20 +190,7 @@ def summarize_text(
             compressed_chars=compressed_chars,
             returned_chars=compressed_chars,
         )
-        if record_metrics and eff_root is not None:
-            record_summarize_metric(
-                project_root=eff_root,
-                task=task,
-                provider="",
-                backend="local",
-                model="below-threshold",
-                used_llm=False,
-                raw_chars=raw_chars,
-                compressed_chars=compressed_chars,
-                returned_chars=compressed_chars,
-                attempts_count=1,
-            )
-        return out
+        return finish(out, "below_threshold")
 
     system_prompt = (
         "You are a concise engineering log/test/code reader assisting a senior reasoning model. "
@@ -166,6 +203,8 @@ def summarize_text(
         f"Summarize the following output in <= 25 bullet lines:\n\n{compressed}"
     )
 
+    prompt_chars = len(system_prompt) + len(user_prompt)
+    model_started = perf_counter()
     try:
         res = call_with_fallback(
             resolved_cfg,
@@ -178,6 +217,7 @@ def summarize_text(
             temperature=0.0,
             caller=caller,
         )
+        model_ms = (perf_counter() - model_started) * 1000
         out = SummarizeResult(
             summary=res.text,
             used_llm=True,
@@ -193,21 +233,9 @@ def summarize_text(
                 for a in res.attempts
             ],
         )
-        if record_metrics and eff_root is not None:
-            record_summarize_metric(
-                project_root=eff_root,
-                task=task,
-                provider=res.provider,
-                backend=res.backend,
-                model=res.model,
-                used_llm=True,
-                raw_chars=raw_chars,
-                compressed_chars=compressed_chars,
-                returned_chars=len(res.text),
-                attempts_count=len(res.attempts),
-            )
-        return out
+        return finish(out, "llm_success", res.attempts, res.skipped_candidates)
     except ProviderUnavailableError as exc:
+        model_ms = (perf_counter() - model_started) * 1000
         excerpt = deterministic_compress(compressed, max_chars=min(4000, max_input_chars))
         out = SummarizeResult(
             summary=excerpt,
@@ -217,21 +245,9 @@ def summarize_text(
             compressed_chars=compressed_chars,
             returned_chars=len(excerpt),
             fallback_note=str(exc),
+            attempts=[f"{a.provider}/{a.backend}/{a.model}:{a.error}" for a in getattr(exc, "attempts", [])],
         )
-        if record_metrics and eff_root is not None:
-            record_summarize_metric(
-                project_root=eff_root,
-                task=task,
-                provider=provider_override or "",
-                backend="local",
-                model="deterministic-fallback",
-                used_llm=False,
-                raw_chars=raw_chars,
-                compressed_chars=compressed_chars,
-                returned_chars=len(excerpt),
-                attempts_count=1,
-            )
-        return out
+        return finish(out, "deterministic_fallback", getattr(exc, "attempts", []), getattr(exc, "skipped_candidates", []))
 
 
 def run_and_summarize(
@@ -256,6 +272,7 @@ def run_and_summarize(
         if first_tok in {"git", "pytest", "npm", "pnpm", "cargo", "go", "vitest", "jest", "ruff"}:
             exec_cmd = f"rtk {command}"
 
+    command_started = perf_counter()
     proc = subprocess.run(
         exec_cmd,
         shell=True,
@@ -263,6 +280,7 @@ def run_and_summarize(
         capture_output=True,
         text=True,
     )
+    command_ms = (perf_counter() - command_started) * 1000
     combined = ""
     if proc.stdout:
         combined += proc.stdout
@@ -279,5 +297,7 @@ def run_and_summarize(
         force_llm=force_llm,
         project_root=resolved_cfg.project_root or cwd,
         caller=caller,
+        command_ms=command_ms,
+        command_exit_code=proc.returncode,
     )
     return proc.returncode, result

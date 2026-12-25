@@ -17,7 +17,7 @@ from tokeneff.config import find_project_root, get_global_home, load_config, res
 from tokeneff.coord import Coordinator
 from tokeneff.hooks import run_hook_stdio
 from tokeneff.mcp_server import serve_stdio
-from tokeneff.metrics import get_stats, reset_stats
+from tokeneff.metrics import get_stats, get_traces, reset_stats
 from tokeneff.router import resolve_candidates, resolve_tier
 from tokeneff.retention import cleanup_metrics, policy
 from tokeneff.scaffold import ALL_CLIENTS, init_project, setup_global, sync_docs
@@ -198,6 +198,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_stats.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
     p_stats.add_argument("--reset", action="store_true", help="Reset efficiency stats for this scope.")
     p_stats.add_argument("--cwd", help="Project directory.")
+
+    p_traces = sub.add_parser("traces", help="Inspect recent content-free performance traces.")
+    p_traces.add_argument("--global", action="store_true", dest="global_scope")
+    p_traces.add_argument("--cwd", help="Project directory.")
+    p_traces.add_argument("--days", type=int, default=None)
+    p_traces.add_argument("--limit", type=int, default=20, help="Recent traces (1-1000).")
+    p_traces.add_argument("--json", action="store_true", dest="as_json")
 
     return parser
 
@@ -454,6 +461,27 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
         return 0
 
+    if args.command == "traces":
+        if not 1 <= args.limit <= 1000:
+            parser.error("--limit must be between 1 and 1000")
+        base = Path(args.cwd).expanduser().resolve() if args.cwd else Path.cwd().resolve()
+        proj_root = load_config(base).project_root or find_project_root(base) or base
+        result = get_traces(proj_root, global_scope=args.global_scope, days=args.days, limit=args.limit)
+        if args.as_json:
+            print(json.dumps(result, indent=2))
+        else:
+            for t in result["traces"]:
+                print(f"{t['trace_id']} {t['task']} {t['outcome']} total={t['elapsed_ms']}ms "
+                      f"command={t['command_ms']}ms model={t['model_ms']}ms "
+                      f"chars={t['raw_chars']}->{t['returned_chars']}")
+                for a in t["attempts"]:
+                    print(f"  {a['provider']}/{a['backend']}/{a['model']} {a['elapsed_ms']}ms "
+                          f"{'ok' if a['success'] else a['error_category']} "
+                          f"tokens={a['input_tokens']}/{a['output_tokens']}")
+            if not result["traces"]:
+                print("No performance traces recorded in this window yet.")
+        return 0
+
     if args.command == "stats":
         base = Path(args.cwd).expanduser().resolve() if args.cwd else Path.cwd().resolve()
         resolved = load_config(base)
@@ -493,6 +521,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                     f"    - {m['provider']}/{m['backend']}/{m['model']}: "
                     f"{m['runs']} runs (~{m['est_tokens_saved']} est tokens saved)"
                 )
+        perf = st["performance"]
+        print(f"Performance: {perf['traced_runs']} traced runs | "
+              f"p50={perf['p50_elapsed_ms']}ms p95={perf['p95_elapsed_ms']}ms | "
+              f"failed_attempts={perf['failed_attempts']} ({perf['failed_attempt_ms']}ms)")
+        for note in perf["diagnostics"]:
+            print(f"  - {note}")
         if "coordination" in st:
             co = st["coordination"]
             print("Cross-Conversation Coordination:")
